@@ -25,7 +25,7 @@ void Z80TstateCounter::start(uint32_t clock_hz) {
     m_index = m_available = 0;
 
     auto c = z80_tstate_counter_program_get_default_config(0);
-    sm_config_set_in_pins(&c, pIORQ);
+    sm_config_set_in_pins(&c, pM1);
     sm_config_set_in_pin_count(&c, 32);
     sm_config_set_jmp_pin(&c, pWAIT);
     sm_config_set_out_shift(&c, true, false, 32);

@@ -1,26 +1,41 @@
-; Passive estimate of nominal T-states: CLK minus transfer-qualified WAIT.
-; RZ80/TV80 samples WAIT on rising CLK. No outputs or CPU interrupts.
+; Passive estimate of nominal T-states: CLK minus inserted wait states.
+; RZ80 (like a real Z80) samples WAIT on falling CLK: T2 and each Tw of a
+; memory cycle, the automatic Tw and each later Tw of an I/O cycle, Tw2 of
+; INTA. A reply that releases WAIT before that edge costs no wait state.
+; Only RD and IORQ assert WAIT, and only after they fall, so a WAIT-low
+; falling edge is always a sample point except T2 of an I/O cycle.
+; No outputs or CPU interrupts.
 .program z80_tstate_counter
 .pio_version 1
 ; OUT PC selects these four entries, so the decode table must start at zero.
 .origin 0
-    jmp clock_count          ; Neither RD nor WR asserted: refresh/idle.
-    jmp y-- clock_count      ; RD asserted.
-    jmp y-- clock_count      ; WR asserted.
-    jmp y-- clock_count      ; Both asserted (also qualify this case).
+    jmp y-- clock_count      ; Neither M1 nor IORQ: memory read.
+    jmp y-- clock_count      ; M1: opcode fetch.
+    jmp io_t2                ; IORQ: I/O cycle, this edge is T2 (no sample).
+    jmp y-- clock_count      ; M1 and IORQ: interrupt acknowledge, Tw2.
 .wrap_target
 sample:
-    wait 0 gpio 24
     wait 1 gpio 24
+    wait 0 gpio 24
     jmp pin clock_count      ; WAIT high: CPU can advance.
-    mov osr, ~pins           ; IN_BASE=IORQ28; inverted RD/WR are bits 2/3.
-    out null, 2
+    mov osr, ~pins           ; IN_BASE=M1 27; inverted M1/IORQ are bits 0/1.
     out pc, 2
 clock_count:
     jmp x-- sample
+window:
     mov isr, ~y              ; Y starts at -1, decremented for each wait.
     push block
     pull block               ; Endless TX DMA supplies clocks/window - 1.
     mov x, osr
     mov y, ~null
 .wrap
+; I/O cycle: the CPU inserts its automatic Tw whatever WAIT is at T2, then
+; stretches while WAIT is low at falling CLK.
+io_edge:
+    wait 1 gpio 24
+    wait 0 gpio 24
+    jmp pin clock_count      ; WAIT released: the cycle completes.
+    jmp y-- io_t2            ; Tw with WAIT low: one wait state.
+io_t2:
+    jmp x-- io_edge
+    jmp window               ; Window ends mid-cycle: next edge restarts decode.

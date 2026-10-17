@@ -195,21 +195,30 @@ or adding work to the bus-service loop.
 ## Runtime T-state label
 
 The normal LCD firmware now runs `Z80TstateCounter` continuously. One PIO2
-state machine counts transfer-qualified WAIT at rising CLK edges in 20 ms
-windows. Two endless DMA channels reload the window and store a 64-entry
-ring; there are no measurement interrupts or bus-loop calls. Core1 polls
-the ring between rendered frames and averages its latest 50 samples once
-per second. The outer-border label now shows, for example, ` 67022 T`, at
+state machine counts CLK in 20 ms windows and subtracts the wait states the
+CPU really inserted: WAIT low at a falling CLK edge, the sample point of
+RZ80 and a real Z80 (T2/Tw of memory cycles, the automatic Tw and later Tw
+of I/O, Tw2 of INTA; I/O's T2 is skipped). A reply that releases WAIT
+before T2 falls (common at 300 MHz) therefore costs and counts nothing.
+Two endless DMA channels reload the window and store a 64-entry ring;
+there are no measurement interrupts or bus-loop calls. Core1 polls the
+ring between rendered frames and averages its latest 50 samples once per
+second. The outer-border label now shows, for example, ` 67022 T`, at
 the same x=24, y=1 position. It shows a placeholder until samples are ready.
 
 This is an estimate of nominal T-states per 20 ms, including HALT/refresh,
-not an instruction counter. WAIT assertions without RD/WR are excluded.
+not an instruction counter. Only RD and IORQ make the guard assert WAIT,
+so the counter decodes just M1 and IORQ at a WAIT-low edge. If a window
+ends on a WAIT-low edge of an I/O cycle, one wait state of that cycle can
+go unsubtracted in the next window (about 1 in 25000 in the test).
 The CLK synchronization setting matches the calibrated capture described
 above; the other control inputs keep their synchronizers.
 
 Run `python3 tests/test_tstate_counter.py derived/drv_rel` after building
-to execute the assembled counter against generated waveforms, including
-refresh, read/write waits, no-wait transfers and consecutive window reloads.
+to execute the assembled counter against a modelled RZ80 bus: fetches,
+reads, posted writes, I/O and INTA with 0..3 wait states, replies before
+the first sample point, and consecutive window reloads, at 300 MHz / 6 MHz
+and the minimum 16:1 clock ratio.
 `test_zxdisplay.py` also checks the new label, including its last character
 and pixel-buffer guards.
 
