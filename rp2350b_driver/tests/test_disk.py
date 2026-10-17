@@ -424,7 +424,7 @@ def main():
         folder = Path(name)
         print(compile_and_run(folder, 'unit', UNIT), end='')
         scl_path = folder/'test.scl'; scl_path.write_bytes(scl)
-        image = media.disk_image(scl_path)
+        image, _ = media.disk_image(scl_path)
         assert len(image) == 4096 + 256 and image[:9] == b'boot    B' # Trimmed after "boot".
         (folder/'test.trd').write_bytes(image)
         z80emu = Path(os.environ.get('Z80EMU', Path.home()/'Projects/speccy/z80emu'))

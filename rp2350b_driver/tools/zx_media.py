@@ -3,17 +3,22 @@
 
 Uploads a buffered TAP and controls its playback, and mounts TRD/SCL disk
 images in drives A..D (stored in RP flash, so they survive an RP reset).
+Either may also be the first matching file anywhere inside a .zip.
 Run without a command for an interactive prompt. Python standard library only.
 """
 import argparse
+import io
 import json
 import os
 from pathlib import Path
 import secrets
 import shlex
+import shutil
 import socket
 import struct
+import sys
 import time
+import zipfile
 import zlib
 
 # readline adds Up/Down command recall to input() on macOS and Linux.
@@ -28,8 +33,9 @@ DISK_CHUNK = 2048   # Tape chunks stay 512 bytes for older firmware.
 DISK_WINDOW = 3     # Chunks in flight; the RP's 8 KiB RTT down buffer holds three.
 MAX_REPLY = 1024    # Disk status replies are longer than requests.
 DRIVES = 'ABCD'
-COMMANDS = ('tape <tap-file>, stop, rewind, reset, mode normal|fast, '
-            'disk <trd|scl-file> [A|B|C|D] [ro], eject [A|B|C|D], blank [A|B|C|D] [label], '
+PROMPT = 'zx> '
+COMMANDS = ('tape <tap|zip-file>, stop, rewind, reset, mode normal|fast, '
+            'disk <trd|scl|zip-file> [A|B|C|D] [ro], eject [A|B|C|D], blank [A|B|C|D] [label], '
             'disks, status, quit')
 
 # TR-DOS geometry: 80 cylinders x 2 sides x 16 sectors of 256 bytes.
@@ -73,6 +79,25 @@ def command_completions(line):
         return []
 
 
+def show_choices(line, matches):
+    """List ambiguous completions by their last path part (or command name)
+    in columns, then redraw the prompt and the line being edited."""
+    names = []
+    for match in matches:
+        words = shlex.split(match)
+        if words[0] in ('tape', 'disk') and len(words) == 2:
+            path = words[1]
+            match = path.rstrip('/').rsplit('/', 1)[-1] + ('/' if path.endswith('/') else '')
+        names.append(match)
+    width = max(len(name) for name in names) + 2
+    columns = max(1, shutil.get_terminal_size().columns // width)
+    print()
+    for row in range(0, len(names), columns):
+        print(''.join(name.ljust(width) for name in names[row:row + columns]).rstrip())
+    sys.stdout.write(PROMPT + readline.get_line_buffer())
+    sys.stdout.flush()
+
+
 def setup_terminal():
     if readline is None:
         return
@@ -81,6 +106,16 @@ def setup_terminal():
     def complete(text, state):
         if state == 0:
             matches[:] = command_completions(text)
+            if len(matches) > 1:
+                # Insert what all matches share; if that adds nothing, list
+                # them now (one Tab, short names) instead of the editor's
+                # second-Tab list of whole command lines.
+                common = os.path.commonprefix(matches)
+                if len(common) > len(text):
+                    matches[:] = [common]
+                else:
+                    show_choices(text, matches)
+                    matches[:] = []
         return matches[state] if state < len(matches) else None
 
     # Treat the whole prefix as one completion, including quoted filenames.
@@ -168,12 +203,33 @@ def scl_to_trd(data, label):
     return bytes(image)
 
 
-def disk_image(filename):
-    """Return the TRD bytes to upload: SCL converted, empty tail trimmed.
-
-    The RP reads past the uploaded size as zeros, so trimming only saves time."""
+def media_file(filename, suffixes):
+    """Return (bytes, name) of a media file. A .zip yields its first entry
+    (archive order, any subdirectory) with one of the suffixes; name is then
+    the entry's file name."""
     path = Path(filename).expanduser()
     data = path.read_bytes()
+    if path.suffix.lower() != '.zip':
+        return data, path.name
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        entries = [info for info in archive.infolist() if not info.is_dir()
+                   and not info.filename.startswith('__MACOSX/')
+                   and not Path(info.filename).name.startswith('._')]
+        found = [info for info in entries if Path(info.filename).suffix.lower() in suffixes]
+        if not found:
+            listing = ', '.join(info.filename for info in entries) or 'nothing'
+            raise ValueError(f'{path.name}: no {"/".join(suffixes)} file inside (has {listing})')
+        others = f' (first of {len(found)})' if len(found) > 1 else ''
+        print(f'{path.name}: using {found[0].filename}{others}')
+        return archive.read(found[0]), Path(found[0].filename).name
+
+
+def disk_image(filename):
+    """Return (TRD bytes to upload, name): SCL converted, empty tail trimmed.
+
+    The RP reads past the uploaded size as zeros, so trimming only saves time."""
+    data, name = media_file(filename, ('.trd', '.scl'))
+    path = Path(name)
     if data[:8] == b'SINCLAIR':
         data = scl_to_trd(data, path.stem)
     elif path.suffix.lower() not in ('.trd', ''):
@@ -184,7 +240,7 @@ def disk_image(filename):
         data += bytes(SECTOR - len(data) % SECTOR)
     end = len(data.rstrip(b'\0'))
     end = max(16 * SECTOR, -(-end // SECTOR) * SECTOR)
-    return data[:end].ljust(16 * SECTOR, b'\0')
+    return data[:end].ljust(16 * SECTOR, b'\0'), name
 
 
 def parse_drive(word):
@@ -278,7 +334,7 @@ class MediaClient:
             print()
 
     def tape(self, filename):
-        data = Path(filename).expanduser().read_bytes()
+        data, _ = media_file(filename, ('.tap',))
         blocks = validate_tap(data)
         status = self.request(6)
         if len(data) > status['capacity']:
@@ -293,7 +349,10 @@ class MediaClient:
         return result
 
     def disk(self, filename, drive=0, write_protect=False, image=None, name=None):
-        data = image if image is not None else disk_image(filename)
+        if image is None:
+            image, inner = disk_image(filename)
+            name = name or inner
+        data = image
         name = (name or Path(filename).name)[:24].encode('ascii', 'replace')
         started = time.monotonic()
         self.request(0x10, struct.pack('<BBII', drive, int(write_protect), len(data), zlib.crc32(data)) + name)
@@ -313,7 +372,7 @@ class MediaClient:
             write_protect = 'ro' in options
             drives = [word for word in rest[1:] if word.lower() != 'ro']
             if len(drives) > 1 or options.count('ro') > 1:
-                raise ValueError('Usage: disk <trd|scl-file> [A|B|C|D] [ro]')
+                raise ValueError('Usage: disk <trd|scl|zip-file> [A|B|C|D] [ro]')
             self.disk(rest[0], parse_drive(drives[0]) if drives else 0, write_protect)
             print(format_disks(self.request(0x14)))
             return
@@ -361,7 +420,7 @@ def main():
             client.command(['status'])
             while True:
                 try:
-                    words = shlex.split(input('zx> '), posix=os.name != 'nt')
+                    words = shlex.split(input(PROMPT), posix=os.name != 'nt')
                     if os.name == 'nt':
                         words = [w[1:-1] if len(w)>1 and w[0]==w[-1] and w[0] in '\"\'' else w for w in words]
                     if words in (['quit'], ['exit']):

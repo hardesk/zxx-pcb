@@ -23,6 +23,7 @@ python3 tools/zx_media.py        # or: make media (aliases: make tape, make rtt2
 
 ```text
 zx> tape /path/to/game.tap
+zx> tape /path/to/game.zip       # first .tap inside, any subdirectory
 zx> mode fast
 zx> disk /path/to/demo.trd       # drive A
 zx> disk /path/to/game.scl B ro  # drive B, read-only
@@ -33,6 +34,8 @@ zx> quit
 Up/Down arrows recall command history on macOS/Linux through Python readline.
 History is kept for the current tool session. Tab completes commands and filenames
 after `tape ` and `disk `, including directories, `~/` paths and filenames containing spaces.
+A Tab that cannot extend the line lists the choices by name, so `tape taps/` plus Tab
+shows everything in `taps/`.
 
 Quote paths containing spaces. Windows paths also work as one-shot arguments;
 forward-slash paths work in the interactive prompt on every platform.
@@ -50,6 +53,8 @@ Keyboard channel 1 can remain connected while uploading or playing tape.
 - `tape <file>` validates block lengths locally, uploads in acknowledged 512-byte
   chunks, and commits/arms the whole file after CRC verification on the RP.
   This replaces the previous tape. Files up to **256 KiB** are supported.
+  A `.zip` is unpacked on the host: the first `.tap` entry in archive order, in
+  any subdirectory, is uploaded (macOS `__MACOSX/` and `._` entries are skipped).
 - `stop` stops playback and keeps the file. It does not press BREAK on the ZX;
   use the keyboard sender's Escape if you also want to cancel LOAD.
   During an incomplete upload, `stop` aborts it and releases the buffer.
@@ -97,7 +102,8 @@ Build with `-DZX_PENTAGON_ROM=OFF` for the original Spectrum 128 menu.
   a drive is given. SCL is converted to TRD on the host (files laid out from
   track 1, catalog and disk info sector written as TR-DOS would). The empty tail
   of the image is not sent: the RP reads unwritten sectors as zeros. `ro`
-  write-protects the drive.
+  write-protects the drive. A `.zip` mounts its first `.trd` or `.scl` entry,
+  chosen as for tapes; the drive shows that entry's name.
 - `eject [A|B|C|D]` empties a drive (A by default); `disks` lists them; `status`
   shows the tape and the disks.
 - `blank [A|B|C|D] [label]` mounts a freshly formatted 80-track double-sided disk.
