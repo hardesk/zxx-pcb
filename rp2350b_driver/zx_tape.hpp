@@ -51,8 +51,11 @@ public:
     uint8_t rom_byte(uint16_t address, uint8_t original) const {
         if (!fast_active_) return original;
         static constexpr uint8_t skip_pilot[]={0x0e,0x02,0xc3,0x9f,0x05}; // LD C,2; JP 059F
+        // Both ports have A1=1: IN A,(n) puts A on A15..A8, and a port with
+        // A1=0 and A>=C0 is the Spectrum 128 AY's IN 0xFFFD, which a real AY
+        // (or the RZ80 FPGA's built-in one) answers instead of the RP.
         static constexpr uint8_t get_byte[]={
-            0xdb,0xfd,0xb7,0xc8, // IN A,(FD); OR A; RET Z (no bytes/error)
+            0xdb,0xf7,0xb7,0xc8, // IN A,(F7); OR A; RET Z (no bytes/error)
             0xdb,0xfb,0x6f,0xc3,0xd8,0x05 // IN A,(FB); LD L,A; JP 05D8
         };
         // When a file arrives after LOAD is waiting, enter at a whole-instruction
@@ -69,7 +72,7 @@ public:
     }
     bool fast_io(uint16_t port, uint8_t& value) {
         if (!fast_active_) return false;
-        if (uint8_t(port)==0xfd) { value=state_==State::Playing && byte_<end_; return true; }
+        if (uint8_t(port)==0xf7) { value=state_==State::Playing && byte_<end_; return true; }
         if (uint8_t(port)!=0xfb) return false;
         value=state_==State::Playing && byte_<end_ ? memory_[byte_++] : 0;
         return true;

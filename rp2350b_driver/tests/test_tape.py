@@ -109,16 +109,17 @@ int main() {
     t.observe_fetch(0x0556,0x14,false);assert(t.rom_byte(0x0562,0xdb)==0xdb);
     t.observe_fetch(0x0556,0x14,true);
     assert(t.rom_byte(0x0562,0xdb)==0x0e && t.rom_byte(0x0564,0x1f)==0xc3);
-    assert(t.rom_byte(0x05c8,0x2e)==0xdb && t.rom_byte(0x05c9,1)==0xfd);
+    assert(t.rom_byte(0x05c8,0x2e)==0xdb && t.rom_byte(0x05c9,1)==0xf7);
     assert(t.rom_byte(0x05a9,0x08)==0x08); // Existing LOAD/VERIFY loop is unchanged.
     assert(!t.set_mode(ZxTape::Mode::Normal));
     uint8_t v=0;
     for(unsigned i=2;i<5;++i) {
-        assert(t.fast_io(0x12fd,v) && v==1);
+        assert(t.fast_io(0x12f7,v) && v==1);
         assert(t.fast_io(0xabfb,v) && v==tap[i]);
     }
-    assert(t.fast_io(0xfd,v) && v==0); // Short block causes RET Z, carry clear.
+    assert(t.fast_io(0xf7,v) && v==0); // Short block causes RET Z, carry clear.
     assert(!t.fast_io(0xfe,v));
+    assert(!t.fast_io(0xfffd,v)); // AY register read is never the status port.
     t.observe_fetch(0x053f,0xf5,true);
     assert(t.block()==1 && std::string(t.state_name())=="armed");
     assert(!t.fast_io(0xfb,v));assert(t.rom_byte(0x0562,0xdb)==0xdb);
@@ -127,15 +128,15 @@ int main() {
     t.observe_fetch(0x053f,0xf5,true); // Rejected flag/VERIFY failure skips the rest.
     assert(t.block()==2 && std::string(t.state_name())=="finished");
     assert(t.rewind());t.observe_fetch(0x0556,0x14,true);t.stop();
-    assert(t.fast_io(0xfd,v) && v==0); // Stop keeps overlay until safe error return.
+    assert(t.fast_io(0xf7,v) && v==0); // Stop keeps overlay until safe error return.
     assert(t.rom_byte(0x05c8,0x2e)==0xdb);
     t.observe_fetch(0x053f,0xf5,true);assert(t.set_mode(ZxTape::Mode::Normal));
     // Upload or rewind after LOAD is already waiting must still enter fast mode.
     assert(t.set_mode(ZxTape::Mode::Fast));assert(t.rewind());
     t.observe_fetch(0x05f1,0xdb,true); // First observed fetch is in the EAR sampling loop.
-    assert(!t.fast_io(0xfd,v)); // Cannot replace an instruction in mid-loop.
+    assert(!t.fast_io(0xf7,v)); // Cannot replace an instruction in mid-loop.
     t.observe_fetch(0x05ed,0x04,true); // Safe start of the sampling loop.
-    assert(t.fast_io(0xfd,v) && v==1);
+    assert(t.fast_io(0xf7,v) && v==1);
     assert(t.rom_byte(0x05ed,0x04)==0xe1); // Jump back to initialization after PUSH.
     assert(t.rom_byte(0x05ee,0xc8)==0x7d && t.rom_byte(0x05f4,0xa9)==0xc3);
     t.observe_fetch(0x053f,0xf5,true);
