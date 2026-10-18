@@ -101,6 +101,8 @@ def addresses(elf):
         'screen_offset': '&((Rp2350ZxEnv*)0)->display_screen',
         'read_pages_offset': '&((Rp2350ZxEnv*)0)->m_read_pages',
         'ram_pages_offset': '&((Rp2350ZxEnv*)0)->m_ram_pages',
+        'fast_reads_offset': '&((Rp2350ZxEnv*)0)->m_fast_reads',
+        'fast_writes_offset': '&((Rp2350ZxEnv*)0)->m_fast_writes',
         'ram_banks_offset': '&((Rp2350ZxEnv*)0)->m_ram_banks',
         'loader_offset': '&((Rp2350ZxEnv*)0)->m_standard_loader_rom',
         'wait_ring': "&'main::display'.m_tstate_counter.m_wait_samples",
@@ -193,6 +195,19 @@ def main():
     # RP2350 adds high-bank registers between the low-bank aliases. These
     # SET/CLR offsets differ from RP2040; never write GPIO_OUT/HI_OUT directly.
     def reset(level): probe.write(0xd0000018 if level else 0xd0000020, 1 << 25)
+    fast_reads = probe.read(env + layout['fast_reads_offset'])[0]
+    def map_page(page, read, write=None):
+        # The bus loop reads through the per-256-byte fast tables
+        # (Rp2350ZxEnv::update_fast_pages): fetch entries 0..255, data reads
+        # 256..511. Rewrite both with the pointer.
+        probe.write(env+layout['read_pages_offset']+4*page, read)
+        blocks = ' '.join(str(read + 256*i) for i in range(64))
+        for half in (0, 1024):
+            probe.command(f'write_memory {fast_reads+half+256*page:#x} 32 {{{blocks}}}')
+        if write is not None:
+            probe.write(env+layout['ram_pages_offset']+4*page, write)
+            blocks = ' '.join(str(write + 256*i) for i in range(64))
+            probe.command(f'write_memory {env+layout["fast_writes_offset"]+256*page:#x} 32 {{{blocks}}}')
     def average():
         next_index = (probe.read(DMA+rx*64+4)[0] & 255) // 4
         values = probe.read(layout['wait_ring'], 64)
@@ -205,16 +220,15 @@ def main():
         boot[:3] = bytes((0xc3, 0, 0x80))
         boot[0x38:0x3b] = bytes((0xc3, FRAME_HANDLER & 255, FRAME_HANDLER >> 8)) # frame_work IM1.
         write_bytes(probe, ram[0], boot)
-        probe.write(env+layout['read_pages_offset'], ram[0])
+        map_page(0, ram[0])
         # The cloned standard ROM still has its normal loader fingerprint.
         probe.command(f'write_memory {env+layout["loader_offset"]:#x} 8 {{1}}')
         selected = args.case or (CASES + EXTRA_CASES if args.extended else CASES)
         for case_id, case in enumerate(selected, 1):
             reset(False); time.sleep(.02)
             # rom_* cases page the real ROM in with OUT 7FFD; boot each case from the clone.
-            probe.write(env+layout['read_pages_offset'], ram[0])
-            probe.write(env+layout['read_pages_offset']+12, ram[3])
-            probe.write(env+layout['ram_pages_offset']+12, ram[3])
+            map_page(0, ram[0])
+            map_page(3, ram[3], ram[3])
             assert not probe.read(0xd0000004)[0] & (1<<25), 'RZ80 RESET did not assert'
             if case == 'frame_work':
                 write_bytes(probe, ram[2], frame_program(case_id))
@@ -286,7 +300,7 @@ def main():
     finally:
         reset(False); time.sleep(.02)
         for page, data in saved.items(): write_bytes(probe, ram[page], data)
-        probe.write(env+layout['read_pages_offset'], read0)
+        map_page(0, read0)
         probe.command(f'write_memory {env+layout["loader_offset"]:#x} 8 {{{loader}}}')
         reset(True); time.sleep(2); request(8); time.sleep(2)
         probe.sock.close()

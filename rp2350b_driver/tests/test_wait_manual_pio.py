@@ -145,10 +145,12 @@ class Bus:
         if source is None:
             source = (Path(__file__).resolve().parents[1] / 'z80_bus_async.pio').read_text()
         self.detector = SM(source, 'z80_async_detector', 0)
+        self.read_detector = SM(source, 'z80_async_read_detector', 0)
         self.service = SM(source, 'z80_async_bus', 0)
         self.wait_sm = SM(source, 'z80_async_guard', 1, status_irq=3, in_base=wait_in_base,
                           jmp_pin=RD)
-        assert len(self.detector.code) + len(self.service.code) <= 32
+        assert (len(self.detector.code) + len(self.read_detector.code) +
+                len(self.service.code)) <= 32
         self.tick = 0
         self.pins = 0xfa000000
         self.flags = set()
@@ -163,6 +165,7 @@ class Bus:
         self.service.step(self)
         self.wait_sm.step(self)
         self.detector.step(self)
+        self.read_detector.step(self)
         self.tick += 1
 
 
@@ -244,10 +247,10 @@ class AsyncWaitTest(unittest.TestCase):
         raw = 0xfa4000a5 & ~((1 << MREQ) | (1 << RD))
         for _ in range(50):
             bus.step(raw)
-            if bus.detector.pc == bus.detector.labels['request']:
+            if bus.read_detector.code[bus.read_detector.pc] == 'push block':
                 break
         else:
-            self.fail('detector did not accept the read')
+            self.fail('read detector did not accept the read')
         # Change both address and RD after acceptance, before publication.
         changed = (raw | (1 << RD)) ^ (1 << 8)
         for _ in range(20):
@@ -296,8 +299,9 @@ class AsyncWaitTest(unittest.TestCase):
     def test_control_truth_table_and_reset(self):
         for bits in range(32):
             m1, io, mem, rd, wr = [bool(bits & (1 << n)) for n in range(5)]
-            expected = (((mem or io) and (rd or wr)) or
-                        (io and m1 and not (mem or rd or wr)))
+            # Any RD is a read (read detector). Otherwise only the three
+            # coherent Z80 patterns: memory write, I/O write, INTA.
+            expected = rd or (wr and (mem != io) and not m1) or (io and m1 and not (mem or wr))
             for reset in (False, True):
                 bus = Bus()
                 pins = 0xfa000000 & ~(bits << 27)

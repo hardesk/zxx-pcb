@@ -48,13 +48,17 @@ void AsyncBusDriver::init(uint32_t z80_hz)
     clock_sm_ = pio_claim_unused_sm(clock_pio_, true);
     wait_sm_ = pio_claim_unused_sm(clock_pio_, true);
     detector_sm_ = pio_claim_unused_sm(bus_pio_, true);
+    read_detector_sm_ = pio_claim_unused_sm(bus_pio_, true);
+    const uint32_t write_empty = 1u << (PIO_FSTAT_RXEMPTY_LSB + detector_sm_);
     fifo_access_ = {&bus_pio_->fstat, &bus_pio_->rxf[detector_sm_],
-                   &bus_pio_->txf[bus_sm_], 1u << (PIO_FSTAT_RXEMPTY_LSB + detector_sm_)};
+                   &bus_pio_->rxf[read_detector_sm_], &bus_pio_->txf[bus_sm_], write_empty,
+                   write_empty | (1u << (PIO_FSTAT_RXEMPTY_LSB + read_detector_sm_))};
 
     const uint bus_offset = pio_add_program(bus_pio_, &z80_async_bus_program);
     const uint clock_offset = pio_add_program(clock_pio_, &z80_async_clock_program);
     const uint guard_offset = pio_add_program(clock_pio_, &z80_async_guard_program);
     const uint detector_offset = pio_add_program(bus_pio_, &z80_async_detector_program);
+    const uint read_detector_offset = pio_add_program(bus_pio_, &z80_async_read_detector_program);
 
     assign_async_bus_pins(bus_pio_, clock_pio_);
 
@@ -72,7 +76,6 @@ void AsyncBusDriver::init(uint32_t z80_hz)
     sm_config_set_in_pins(&guard_config, pIORQ);
     sm_config_set_in_pin_count(&guard_config, 32);
     sm_config_set_out_shift(&guard_config, true, false, 32);
-    sm_config_set_mov_status(&guard_config, STATUS_IRQ_SET, kDataReadyIrq);
     sm_config_set_jmp_pin(&guard_config, pRD); // RD low asserts WAIT
 
 
@@ -80,8 +83,13 @@ void AsyncBusDriver::init(uint32_t z80_hz)
     sm_config_set_in_pins(&detector_config, pD0);
     sm_config_set_in_pin_count(&detector_config, 32);
     sm_config_set_out_shift(&detector_config, true, false, 32);
-    sm_config_set_jmp_pin(&detector_config, pRESET);
     sm_config_set_clkdiv(&detector_config, 1.0f);
+
+    pio_sm_config read_detector_config =
+        z80_async_read_detector_program_get_default_config(read_detector_offset);
+    sm_config_set_in_pins(&read_detector_config, pD0);
+    sm_config_set_in_pin_count(&read_detector_config, 32);
+    sm_config_set_clkdiv(&read_detector_config, 1.0f);
 
     pio_sm_config bus_config = z80_async_bus_program_get_default_config(bus_offset);
     sm_config_set_in_pins(&bus_config, pD0);
@@ -90,10 +98,9 @@ void AsyncBusDriver::init(uint32_t z80_hz)
     sm_config_set_out_shift(&bus_config, true, false, 32);
     sm_config_set_clkdiv(&bus_config, 1.0f);
 
-    pio_interrupt_clear(bus_pio_, 4);
-    pio_interrupt_clear(bus_pio_, 5);
     pio_interrupt_clear(clock_pio_, kDataReadyIrq);
     pio_sm_init(bus_pio_, detector_sm_, detector_offset, &detector_config);
+    pio_sm_init(bus_pio_, read_detector_sm_, read_detector_offset, &read_detector_config);
     pio_sm_init(bus_pio_, bus_sm_, bus_offset, &bus_config);
     pio_sm_init(clock_pio_, clock_sm_, clock_offset, &clock_config);
     pio_sm_init(clock_pio_, wait_sm_, guard_offset, &guard_config);
@@ -110,6 +117,7 @@ void AsyncBusDriver::init(uint32_t z80_hz)
     pio_sm_set_enabled(clock_pio_, wait_sm_, true);
     pio_sm_set_enabled(bus_pio_, bus_sm_, true);
     pio_sm_set_enabled(bus_pio_, detector_sm_, true);
+    pio_sm_set_enabled(bus_pio_, read_detector_sm_, true);
     pio_sm_set_enabled(clock_pio_, clock_sm_, true);
 }
 

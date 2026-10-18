@@ -78,6 +78,9 @@ void display_core1() {
 #ifdef Z80_WAIT_CAPTURE
 #include "tests/wait_capture.hpp"
 #endif
+#ifdef Z80_BUS_CAPTURE
+#include "tests/bus_capture.hpp"
+#endif
 
 using std::size_t;
 
@@ -254,7 +257,11 @@ struct Rp2350ZxEnv : public ZxEnv<Rp2350ZxEnv>
 {
     template<class T> friend class ZxEnv;
 
-    Rp2350ZxEnv() {
+    // `fast_reads`: 512-entry storage for the bus loop's read table (see
+    // fast_read_block), e.g. in a bank only core0 touches; owned if null.
+    explicit Rp2350ZxEnv(const uint8_t** fast_reads = nullptr)
+        : m_owned_fast_reads(fast_reads ? nullptr : new const uint8_t*[512]{}),
+          m_fast_reads(fast_reads ? fast_reads : m_owned_fast_reads.get()) {
         m_ram_size = 256*256;
         // Eight physical RAM banks plus the legacy RAM backing below 0x4000.
         // Keep banks 5/2/0 at their old flat addresses for the display and 48K use.
@@ -271,6 +278,7 @@ struct Rp2350ZxEnv : public ZxEnv<Rp2350ZxEnv>
             m_read_pages[page] = reinterpret_cast<const uint8_t*>(m_ram_pages[page]);
         }
         display_screen.store(reinterpret_cast<const volatile uint8_t*>(m_ram_banks[5]));
+        update_fast_pages(0xf);
     }
 
     Rp2350ZxEnv(const Rp2350ZxEnv&) = delete;
@@ -278,6 +286,7 @@ struct Rp2350ZxEnv : public ZxEnv<Rp2350ZxEnv>
 
     ~Rp2350ZxEnv() {
         delete[] m_ram;
+        for (const unsigned char* rom : m_roms) delete[] rom;
     }
     
     static constexpr uint64_t kInitialHighPins =
@@ -367,6 +376,7 @@ struct Rp2350ZxEnv : public ZxEnv<Rp2350ZxEnv>
             m_beta->reset();
             m_disks->flush();
         }
+        update_fast_pages(0xf);
     }
 
     uint8_t __no_inline_not_in_flash_func(handle_io_in)(uint16_t port) {
@@ -383,11 +393,15 @@ struct Rp2350ZxEnv : public ZxEnv<Rp2350ZxEnv>
     static constexpr unsigned page_size = 0x4000;
     static constexpr unsigned max_roms = 4, ram_bank_count = 8;
 
-    // Register a borrowed 16 KiB ROM in a numbered slot (0..3). Registration
-    // does not select it. Keep the data alive; call mapping APIs on core0 only.
+    // Register a 16 KiB ROM in a numbered slot (0..3), copied into SRAM: a
+    // flash XIP cache miss would cost the read a wait state. Registration
+    // does not select it. Call mapping APIs on core0 only.
     bool add_rom(const unsigned char* data, size_t size, unsigned bank) {
         if (!data || size != page_size || bank >= max_roms || m_roms[bank]) return false;
-        m_roms[bank] = data;
+        unsigned char* copy = new (std::nothrow) unsigned char[page_size];
+        if (!copy) return false;
+        memcpy(copy, data, page_size);
+        m_roms[bank] = copy;
         // Timing profile is only valid for the standard ROM tape routine.
         m_rom_has_loader[bank] = memcmp(data+0x0556, standard_loader_code,
                                         sizeof(standard_loader_code)) == 0;
@@ -410,6 +424,7 @@ struct Rp2350ZxEnv : public ZxEnv<Rp2350ZxEnv>
             m_standard_loader_rom = m_rom_has_loader[bank];
             update_beta_trap();
         }
+        update_fast_pages(1u << page);
         return true;
     }
 
@@ -422,6 +437,7 @@ struct Rp2350ZxEnv : public ZxEnv<Rp2350ZxEnv>
             if (m_trdos) leave_trdos();
             update_beta_trap();
         }
+        update_fast_pages(1u << page);
         return true;
     }
 
@@ -431,6 +447,7 @@ struct Rp2350ZxEnv : public ZxEnv<Rp2350ZxEnv>
         m_ram_pages[3] = m_ram_banks[bank];
         m_read_pages[3] = reinterpret_cast<const uint8_t*>(m_ram_banks[bank]);
         m_rom_mask &= uint8_t(~(1u << 3));
+        update_fast_pages(1u << 3);
         return true;
     }
 
@@ -447,21 +464,39 @@ struct Rp2350ZxEnv : public ZxEnv<Rp2350ZxEnv>
         m_ram_pages[page][addr & (page_size - 1)] = static_cast<char>(data);
     }
 
-    // True for MREQ+RD (fetch or read) while no tape loader observes the CPU.
-    // Also false inside the Beta 128 paging window (see beta_fetch).
-    __attribute__((always_inline)) bool fast_memory_read(z80pio::BusRequest request) const {
-        return !(request.raw & (z80pio::kRawMreq | z80pio::kRawRd)) && !tape.observes_cpu() &&
-               uint32_t(uint16_t(request.address() - m_trap_base)) >= m_trap_length;
+    // The bus loop's whole decision for a memory read: the 256-byte block
+    // holding the byte, or null when service_pio_request must see the read
+    // (Beta 128 paging fetches, tape loader observation; see update_fast_pages).
+    // M1 is raw bit 27, active low: fetches use entries 0..255, other reads
+    // 256..511.
+    __attribute__((always_inline)) static const uint8_t* fast_read_block(
+            const uint8_t* const* table, z80pio::BusRequest request) {
+        return (request.raw & (z80pio::kRawMreq | z80pio::kRawRd)) ? nullptr
+             : table[uint8_t(request.raw >> 16) | ((request.raw >> 19) & 0x100)];
+    }
+    __attribute__((always_inline)) const uint8_t* fast_read_block(z80pio::BusRequest request) const {
+        return fast_read_block(m_fast_reads, request);
+    }
+    // Fixed for the object's lifetime: the bus loop keeps it in a register.
+    const uint8_t* const* fast_reads() const { return m_fast_reads; }
+    bool fast_memory_read(z80pio::BusRequest request) const { return fast_read_block(request); }
+
+    // MREQ+WR target block: RAM, a discard block for ROM pages, or null for
+    // service_pio_request (48K mode, with its CP/M trap).
+    __attribute__((always_inline)) uint8_t* fast_write_block(z80pio::BusRequest request) const {
+        return (request.raw & (z80pio::kRawMreq | z80pio::kRawWr)) ? nullptr
+                                                                   : m_fast_writes[uint8_t(request.raw >> 16)];
+    }
+    __attribute__((always_inline)) bool fast_memory_write(z80pio::BusRequest request) {
+        uint8_t* block = fast_write_block(request);
+        if (block) block[uint8_t(request.raw >> 8)] = request.data();
+        return block;
     }
 
-    // MREQ+WR to RAM in 128K mode (no 48K CP/M trap). ROM pages ignore writes.
-    __attribute__((always_inline)) bool fast_memory_write(z80pio::BusRequest request) {
-        if ((request.raw & (z80pio::kRawMreq | z80pio::kRawWr)) || !m_128k) return false;
-        const uint16_t addr = request.address();
-        const unsigned page = addr >> 14;
-        if (!(m_rom_mask & (1u << page)))
-            m_ram_pages[page][addr & (page_size - 1)] = static_cast<char>(request.data());
-        return true;
+    // Call after core0 changes tape state outside the bus path (upload,
+    // commit, stop, rewind); loader fetches refresh it themselves.
+    void refresh_tape_view() {
+        if (tape_view() != m_fast_tape) update_fast_pages(0xf);
     }
 
     // Complete request handling; the bus loop inlines only the fast paths.
@@ -504,7 +539,10 @@ struct Rp2350ZxEnv : public ZxEnv<Rp2350ZxEnv>
     }
 
     uint8_t __no_inline_not_in_flash_func(service_tape_read)(uint16_t addr, uint8_t value, bool m1) {
-        if (m1 && tape.observes_cpu()) tape.observe_fetch(addr,value,m_standard_loader_rom);
+        if (m1 && tape.observes_cpu()) {
+            tape.observe_fetch(addr,value,m_standard_loader_rom);
+            refresh_tape_view();
+        }
         return m_standard_loader_rom ? tape.rom_byte(addr,value) : value;
     }
 
@@ -532,6 +570,7 @@ struct Rp2350ZxEnv : public ZxEnv<Rp2350ZxEnv>
             m_standard_loader_rom = false;
         }
         update_beta_trap();
+        update_fast_pages(1u << 0);
     }
 
     template<class... Bytes>
@@ -604,14 +643,56 @@ private:
             m_read_pages[0] = rom;
             m_standard_loader_rom = m_rom_has_loader[m_rom_bank];
         }
+        update_fast_pages(1u << 0);
     }
     void update_beta_trap() {
+        const uint16_t base = m_trap_base;
+        const uint32_t length = m_trap_length;
         if (m_beta && m_trdos) {
             m_trap_base = 0x4000; m_trap_length = 0xc000;
         } else if (m_beta && (m_rom_mask & 1) && m_rom_bank == m_basic_bank) {
             m_trap_base = 0x3d00; m_trap_length = 0x100;
         } else {
             m_trap_base = 0; m_trap_length = 0;
+        }
+        if (base != m_trap_base || length != m_trap_length) update_fast_pages(0xf);
+    }
+
+    // 0: tape idle, 1: armed (only the loader's entry fetches matter),
+    // 2: inside a loader call (every read is observed).
+    uint8_t tape_view() const {
+        return tape.loader_call_active() ? 2 : tape.observes_cpu() ? 1 : 0;
+    }
+
+    // Rebuild the fast tables for CPU pages in `pages` (bit n: page n), then
+    // clear the blocks that must reach service_pio_request:
+    //  - fetches in the Beta 128 window (3Dxx, or RAM while TR-DOS is in);
+    //  - fetches in LD-BYTES (0556..0604) while a tape is armed, and every
+    //    fetch inside a loader call (it counts instruction T states);
+    //  - reads there during a loader call (fast mode overlays operands).
+    // Only fetches in page 0 are trapped except TR-DOS's RAM window and a
+    // loader call, which rebuild every page when they change.
+    void update_fast_pages(unsigned pages) {
+        const uint8_t** fetches = m_fast_reads;
+        const uint8_t** reads = m_fast_reads + 256;
+        for (unsigned page = 0; page < 4; ++page) {
+            if (!(pages & (1u << page))) continue;
+            const uint8_t* read = m_read_pages[page];
+            uint8_t* write = reinterpret_cast<uint8_t*>(m_ram_pages[page]);
+            const bool discard = m_rom_mask & (1u << page);
+            for (unsigned i = 0; i < 64; ++i) {
+                fetches[page * 64 + i] = reads[page * 64 + i] = read + i * 256;
+                m_fast_writes[page * 64 + i] = !m_128k ? nullptr : discard ? m_rom_sink : write + i * 256;
+            }
+        }
+        for (uint32_t a = m_trap_base; a < m_trap_base + m_trap_length; a += 256)
+            fetches[a >> 8] = nullptr;
+        m_fast_tape = tape_view();
+        if (m_fast_tape == 2)
+            for (unsigned i = 0; i < 256; ++i) fetches[i] = nullptr;
+        if (m_fast_tape && m_standard_loader_rom) {
+            fetches[0x05] = fetches[0x06] = nullptr; // LD-BYTES 0556..0604
+            if (m_fast_tape == 2) reads[0x05] = reads[0x06] = nullptr;
         }
     }
 
@@ -632,6 +713,13 @@ private:
     char* m_ram_banks[ram_bank_count]{};
     char* m_ram_pages[4]{};
     const uint8_t* m_read_pages[4]{}; // Cached current ROM-or-RAM read mapping.
+    // Per 256-byte block: fast fetch (0..255) and read (256..511) sources and
+    // write targets; null sends the request to service_pio_request.
+    std::unique_ptr<const uint8_t*[]> m_owned_fast_reads;
+    const uint8_t** const m_fast_reads;
+    uint8_t* m_fast_writes[256]{};
+    uint8_t m_rom_sink[256]{}; // Absorbs writes to ROM pages; never read.
+    uint8_t m_fast_tape = 0;   // tape_view() the read table was built for.
 
     char* ram_pointer(uint16_t addr) {
         return m_ram_pages[addr >> 14] + (addr & (page_size - 1));
@@ -775,6 +863,7 @@ static __attribute__((noinline)) bool poll_z80_controls(Rp2350ZxEnv& zx,
 {
     keyboard_rtt.poll(zx.keyboard);
     tape_rtt.poll(zx.tape, &disk_store);
+    zx.refresh_tape_view();
     disk_flush_timer.poll(disk_store, beta_disk);
     const bool keyboard_reset = keyboard_rtt.take_reset_request();
     const bool tape_reset = tape_rtt.take_reset_request();
@@ -828,23 +917,28 @@ static void __no_inline_not_in_flash_func(run_z80_bus)(Rp2350ZxEnv& zx,
 #else
     auto& request_io = bus;
 #endif
+    const auto fast_reads = zx.fast_reads();
     while (true) {
         const z80pio::BusRequest request = request_io.read_request();
+#ifdef Z80_BUS_CAPTURE
+        sio_hw->gpio_hi_set = 1u << (pPIO_DEBUG - 32); // M33 owns the request
+#endif
 
 #if Z80_REPLY_DELAY_US > 0
         delay_state = delay_state * 1664525u + 1013904223u;
         busy_wait_us_32(delay_state % (Z80_REPLY_DELAY_US + 1u));
 #endif
 
-        // Ordinary MREQ+RD (fetch/read) with no tape observer and 128K RAM
-        // writes are inline; everything else takes the outlined SRAM path.
+        // MREQ+RD (fetch/read) and 128K memory writes are one table lookup
+        // (Rp2350ZxEnv::update_fast_pages); everything else takes the
+        // outlined SRAM path.
         uint32_t reply;
-        if (zx.fast_memory_read(request)) {
-            reply = z80pio::read_reply(zx.read_memory(request.address()));
+        if (const uint8_t* block = Rp2350ZxEnv::fast_read_block(fast_reads, request)) {
+            reply = z80pio::read_reply(block[uint8_t(request.raw >> 8)]);
         } else if (z80pio::ActiveBusDriver::posts_memory_writes && request.posted_write()) {
             // Posted memory write: the CPU did not wait and takes no reply.
-            // The shared FIFO keeps bus order. Housekeeping (and a requested
-            // reset) only follows synchronous requests.
+            // Draining writes first keeps bus order. Housekeeping (and a
+            // requested reset) only follows synchronous requests.
             if (!zx.fast_memory_write(request))
                 (void)zx.service_pio_request(request);
             continue;
@@ -857,6 +951,9 @@ static void __no_inline_not_in_flash_func(run_z80_bus)(Rp2350ZxEnv& zx,
             capture.start();
 #endif
         request_io.write_reply(reply);
+#ifdef Z80_BUS_CAPTURE
+        sio_hw->gpio_hi_clr = 1u << (pPIO_DEBUG - 32); // reply written
+#endif
 #ifdef Z80_WAIT_CAPTURE
         if (capture_request < 8)
             capture.finish(capture_request++);
@@ -911,7 +1008,12 @@ int main()
     gpio_set_function(LED_PIN, GPIO_FUNC_SIO);
     blink_hello();
 
-    Rp2350ZxEnv zx;
+    // Static: the bus tables make it too large for core0's scratch stack.
+    // The read table is in scratch Y with that stack, a bank no DMA or
+    // core1 access contends for; the slow paths' state is in scratch X,
+    // shared only with core1's stack.
+    static const uint8_t* __scratch_y("bus_fast_reads") fast_reads[512];
+    static Rp2350ZxEnv __scratch_x("zx_env") zx(fast_reads);
     zx.init();
     static ZxKeyboardRtt keyboard_rtt;
     keyboard_rtt.init();
@@ -987,6 +1089,9 @@ int main()
     printf("LCD disabled: PIO2 reserved for WAIT capture\n");
 #endif
     bus.init(kZ80ClockHz);
+#ifdef Z80_BUS_CAPTURE
+    bus_capture_init();
+#endif
 #ifndef Z80_WAIT_CAPTURE
     display.start_tstate_counter(kZ80ClockHz);
     multicore_launch_core1(display_core1);

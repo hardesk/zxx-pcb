@@ -68,7 +68,8 @@ class HighWaitTest(unittest.TestCase):
                             if bus.wait:
                                 break
                         self.assertEqual(bus.wait, 1)
-                        self.assertGreaterEqual(bus.tick - bus.drive_tick, 9)
+                        # Data/OE are driven before WAIT is released.
+                        self.assertGreaterEqual(bus.tick - bus.drive_tick, 1)
                     for _ in range(20):
                         bus.step(raw)
                         self.assertEqual(bus.wait, 1)

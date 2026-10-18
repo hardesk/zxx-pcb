@@ -68,12 +68,26 @@ int main(int argc,char** argv) {
     assert(tape_machine.tape.begin(sizeof(test_tap),tape_crc(test_tap,sizeof(test_tap))));
     assert(tape_machine.tape.chunk(0,test_tap,sizeof(test_tap)) && tape_machine.tape.commit());
     assert(tape_machine.tape.observes_cpu());
+    // Armed (as after an RTT commit): only the loader's blocks leave the fast path.
+    tape_machine.refresh_tape_view();
+    assert(tape_machine.fast_memory_read(request(0x8000,0,kRawMreq|kRawRd)));
+    assert(tape_machine.fast_memory_read(request(0x04ff,0,kRawMreq|kRawRd|kRawM1)));
+    assert(!tape_machine.fast_memory_read(request(0x0556,0,kRawMreq|kRawRd|kRawM1)));
+    assert(!tape_machine.fast_memory_read(request(0x0604,0,kRawMreq|kRawRd|kRawM1)));
     assert(tape_machine.service_pio_request(request(0x0556,0,kRawMreq|kRawRd|kRawM1))==read_reply(0x14));
+    // Inside the loader call every fetch is observed, and reads of the
+    // overlaid loader (operands); other reads stay fast.
+    assert(!tape_machine.fast_memory_read(request(0x8000,0,kRawMreq|kRawRd|kRawM1)));
+    assert(!tape_machine.fast_memory_read(request(0x05c9,0,kRawMreq|kRawRd)));
+    assert(tape_machine.fast_memory_read(request(0x8000,0,kRawMreq|kRawRd)));
     assert(tape_machine.service_pio_request(request(0x0562,0,kRawMreq|kRawRd))==read_reply(0x0e));
-    assert(tape_machine.handle_io_in(0xfd)==1 && tape_machine.handle_io_in(0xfb)==255);
+    assert(tape_machine.handle_io_in(0xf7)==1 && tape_machine.handle_io_in(0xfb)==255);
     tape_machine.write_memory(0x8000,0x76);
     assert(tape_machine.service_pio_request(request(0x8000,0,kRawMreq|kRawRd|kRawM1))==read_reply(0x76));
     assert(!tape_machine.tape.loader_call_active() && tape_machine.tape.fast_blocks()==1);
+    // Leaving the loader with the tape finished restores every fast block.
+    assert(tape_machine.fast_memory_read(request(0x8000,0,kRawMreq|kRawRd)));
+    assert(tape_machine.fast_memory_read(request(0x0556,0,kRawMreq|kRawRd|kRawM1)));
     assert(tape_machine.service_pio_request(request(0x0562,0,kRawMreq|kRawRd))==read_reply(standard_rom[0x0562]));
     // Consume the remaining fast bytes, and keep interception until M1 leaves.
     assert(tape_machine.tape.rewind());
@@ -263,13 +277,14 @@ int main(int argc,char** argv) {
     dos.handle_io_out(0x7ffd,0x10); // 48 BASIC
     assert(!dos.fast_memory_read(request(0x3d00,0,m1)) && dos.fast_memory_read(request(0x3c00,0,m1)));
     assert(dos.fast_memory_read(request(0x8000,0,m1)));
-    // Font reads at 3D00.. are not fetches.
+    // Font reads at 3D00.. are not fetches, and stay on the fast path.
+    assert(dos.fast_memory_read(request(0x3d08,0,rd)));
     assert(dos.service_pio_request(request(0x3d08,0,rd))==read_reply(standard_rom[0x3d08]) && !dos.trdos_active());
     assert(dos.service_pio_request(request(0x3d13,0,m1))==read_reply(trdos[0x3d13]) && dos.trdos_active());
     assert(dos.peek(0x0000)==trdos[0] && dos.peek(0x3fff)==trdos[0x3fff]);
     dos.write_memory(0x0010,0x99); assert(dos.peek(0x0010)==trdos[0x10]);
-    // While TR-DOS is in, all RAM reads take the slow path.
-    assert(!dos.fast_memory_read(request(0x8000,0,m1)) && !dos.fast_memory_read(request(0x5cc2,0,rd)));
+    // While TR-DOS is in, RAM fetches take the slow path; data reads do not.
+    assert(!dos.fast_memory_read(request(0x8000,0,m1)) && dos.fast_memory_read(request(0x5cc2,0,rd)));
     assert(dos.fast_memory_read(request(0x0100,0,m1)));
     assert((dos.handle_io_in(0x1f)&0x80) && dos.handle_io_in(0xff)==0x3f); // Not ready; no INTRQ/DRQ
     dos.handle_io_out(0x3f,0x27); assert(dos.handle_io_in(0x3f)==0x27);

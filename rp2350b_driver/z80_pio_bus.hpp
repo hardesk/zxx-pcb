@@ -103,19 +103,23 @@ public:
     void reset_cpu() { begin_reset(); end_reset(); }
     struct FifoAccess {
         const volatile uint32_t* status;
-        const volatile uint32_t* rx;
+        const volatile uint32_t* rx;      // detector: posted writes, I/O writes, INTA
+        const volatile uint32_t* rx_read; // read detector: memory and I/O reads
         volatile uint32_t* tx;
-        uint32_t rx_empty;
+        uint32_t rx_empty, both_empty;
         __attribute__((always_inline)) BusRequest read_request() const {
-            while (*status & rx_empty) {}
-            return {*rx};
+            uint32_t fstat;
+            while (((fstat = *status) & both_empty) == both_empty) {}
+            // Bus order: a posted write is pushed long before any later read
+            // can start, so draining the detector FIFO first keeps it.
+            return {(fstat & rx_empty) ? *rx_read : *rx};
         }
         __attribute__((always_inline)) void write_reply(uint32_t reply) const {
             // Exactly one reply per synchronous request; never for a posted
-            // write. The detector rearms for the next synchronous request only
-            // after the service SM has pulled the previous reply and retired
-            // the bus cycle (IRQ5). Consequently TX cannot be full, including
-            // a transaction-safe reset's final reply.
+            // write. WAIT holds each synchronous transfer until the service SM
+            // has pulled its reply, and the detectors rearm only when its strobe
+            // rises. Consequently TX cannot be full, including a
+            // transaction-safe reset's final reply.
             *tx = reply;
         }
     };
@@ -130,6 +134,7 @@ private:
     uint clock_sm_ = 0;
     uint wait_sm_ = 0;
     uint detector_sm_ = 0;
+    uint read_detector_sm_ = 0;
     uint bus_sm_ = 0;
     uint32_t reset_hold_us_ = 10;
     FifoAccess fifo_access_{};

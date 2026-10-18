@@ -189,9 +189,9 @@ void build_program(uint32_t flags) {
         build_program(flags);
         const auto io = bus.fifo_access();
         busy_wait_us_32(20);
-        // Retire anything left from before reset: the detector waits for each
+        // Retire anything left from before reset: a detector waits for each
         // synchronous request's reply before it posts the next one.
-        while (!(io.status[0] & io.rx_empty)) {
+        while ((io.status[0] & io.both_empty) != io.both_empty) {
             const z80pio::BusRequest r = io.read_request();
             if (!r.posted_write()) io.write_reply(z80pio::read_reply(0xff));
         }
@@ -217,7 +217,7 @@ void build_program(uint32_t flags) {
         while (true) {
             const uint32_t now = time_us_32();
             if (armed ? now - arm_time > run_us : now - start > 200000) break;
-            if (io.status[0] & io.rx_empty) continue;
+            if ((io.status[0] & io.both_empty) == io.both_empty) continue;
             const z80pio::BusRequest r = io.read_request();
             uint32_t reply = z80pio::write_reply();
             bool inta = false;
