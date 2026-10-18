@@ -261,3 +261,17 @@ limitations and the FIFO/memory optimization comparison.
 50 Hz IM1 frame (true T per frame and its jitter). The 300 MHz RP clock
 option (`RP_SYS_CLOCK_KHZ=300000`) and the hot-path changes are assessed in
 [bus_speed_20261008.md](bus_speed_20261008.md).
+
+## RESET / INT / NMI timing sweep
+
+`event_test_firmware.cpp` case `0x100` (`event_sweep.cpp`) runs many cases
+per boot: the host writes a Z80 program and PIO-timed RESET/INT/NMI pulses
+(`event_pulse.pio`) into `event_sweep[]`, and each case returns its bus log
+and a 26.67 ns GPIO capture over RTT. Pulses are armed in the opcode fetch of
+a marker NOP and placed at every T-state and 16 phases of the instruction
+under test. `run_event_sweep.py` (cases in `event_sweep_cases.py`) flashes the
+firmware and streams the cases, `analyze_event_sweep.py` decodes T-states,
+machine cycles and instructions and checks acceptance point, stacked PC,
+response length, memory effects, strobes during RESET and the restart, and
+`report_event_sweep.py` writes the tables. Results and the commands:
+[event_sweep_results_20261018.md](event_sweep_results_20261018.md).

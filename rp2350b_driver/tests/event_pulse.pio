@@ -1,0 +1,30 @@
+; One timed low pulse on the SM's OUT pins, referenced to the CPU's own bus.
+; Arm with one word per pulse, fields LSB first:
+;   [7:0]   edges  rising CLK edges to wait, minus one, after M1 is high
+;   [19:8]  fine   further system clocks, minus one
+;   [31:20] width  pulse width in units of four system clocks, minus one
+; Armed during the marker instruction's opcode fetch (M1 low, the CPU held
+; by WAIT), the first pulse is timed from that fetch's M1 rise at T3: edges=0
+; is the marker's T4 rising edge, edges=n the n-th T-state of the next
+; instruction. A queued second word is timed from the end of the first pulse
+; (M1 is then usually high already). 12 instructions: PIO1 has exactly 12
+; left beside the async clock/guard and the GPIO sampler.
+.program event_pulse
+.pio_version 1
+.wrap_target
+    pull block
+    out x, 8
+    out y, 12
+    wait 1 gpio 27              ; M1
+edge:
+    wait 0 gpio 24              ; CLK
+    wait 1 gpio 24
+    jmp x-- edge
+fine:
+    jmp y-- fine
+    mov pins, null              ; assert (active low)
+    out y, 12
+hold:
+    jmp y-- hold [3]
+    mov pins, ~null             ; release
+.wrap

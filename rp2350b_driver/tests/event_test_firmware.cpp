@@ -71,11 +71,13 @@ void phase_put(uint pin,bool level,bool phase) {
  }
 }
 
+void run_sweep();
 int main() {
  stdio_init_all();
  printf("event harness ready\n");
  while(event_test_case==0xffffffffu)sleep_ms(1);
  unsigned id=event_test_case;
+ if(id==0x100)run_sweep(); // never returns
  if(id>=sizeof(cases)/sizeof(*cases))panic("bad case");
  const auto c=cases[id];
  printf("case begin id=%u name=%s clock_hz=1000000 kind=%d mode=%d enabled=%d halt=%d phase=%d extra=%d\n",id,c.name,c.kind,c.mode,c.enabled,c.halt,c.phase,c.extra);
