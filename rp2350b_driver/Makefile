@@ -6,7 +6,7 @@ BUILD_TYPE    ?= Release
 BUS_MODE      ?= ASYNC
 # The external CPU clock is independent of the bus service backend.
 # The early-request async guard is qualified at 5 MHz on the attached FPGA.
-Z80_CLOCK_HZ  ?= 6000000
+Z80_CLOCK_HZ  ?= 4000000
 # RP2350 system clock (300 MHz halves bus reply latency; see tests/bus_speed_20261008.md).
 # Above 150 MHz, main() raises VREG and slows flash SCK. Use 150000 for stock speed.
 RP_SYS_CLOCK_KHZ ?= 300000
