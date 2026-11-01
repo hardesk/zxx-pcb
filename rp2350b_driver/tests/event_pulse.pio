@@ -1,8 +1,8 @@
 ; One timed low pulse on the SM's OUT pins, referenced to the CPU's own bus.
 ; Arm with one word per pulse, fields LSB first:
 ;   [7:0]   edges  rising CLK edges to wait, minus one, after M1 is high
-;   [19:8]  fine   further system clocks, minus one
-;   [31:20] width  pulse width in units of four system clocks, minus one
+;   [19:8]  fine   further SM clocks (150 MHz ticks), minus one
+;   [31:20] width  pulse width in units of four SM clocks, minus one
 ; Armed during the marker instruction's opcode fetch (M1 low, the CPU held
 ; by WAIT), the first pulse is timed from that fetch's M1 rise at T3: edges=0
 ; is the marker's T4 rising edge, edges=n the n-th T-state of the next

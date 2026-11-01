@@ -70,7 +70,7 @@ def short_nmi_section(results):
     for w in widths:
         rows = [r for r in results if r['group'] == 'nmi_short' and r['meta']['width'] == w]
         taken = sum(1 for r in rows if r.get('responses'))
-        ns = round(w * 1e9 / event_sweep_cases.SYS_HZ)
+        ns = round(w * 1e9 / event_sweep_cases.TICK_HZ)
         out.append(f'### {ns} ns pulses: taken in {taken}/{len(rows)}\n')
         # Taken vs. the phase of the pulse start, all T-states and targets together.
         hit = collections.Counter(); total = collections.Counter()

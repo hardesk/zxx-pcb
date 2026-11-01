@@ -6,6 +6,7 @@
 #include "z80_pio_bus.hpp"
 #include "z80_pins.hpp"
 #include "snapshot_timing_capture.hpp"
+#include "sys_clock.hpp"
 extern "C" { volatile uint32_t event_test_case = 0xffffffffu; }
 struct Case { const char *name; int kind, mode; bool enabled, halt, phase; int extra; };
 // kind: RESET=0 INT=1 NMI=2; extra: reset pending=1, IM0 CALL=1/JP=2,
@@ -73,6 +74,7 @@ void phase_put(uint pin,bool level,bool phase) {
 
 void run_sweep();
 int main() {
+ configure_system_clock();
  stdio_init_all();
  printf("event harness ready\n");
  while(event_test_case==0xffffffffu)sleep_ms(1);

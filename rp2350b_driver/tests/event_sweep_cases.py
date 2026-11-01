@@ -5,7 +5,8 @@ marker NOP's T4, n=1 the target's T1) plus phase j/16 of a CLK period after
 that T-state's rising edge. The analysis measures the real placement from the
 GPIO capture; these numbers only aim the PIO.
 """
-SYS_HZ = 150_000_000
+# event_pulse.pio runs on 150 MHz ticks at any clk_sys (event_sweep.cpp)
+TICK_HZ = 150_000_000
 CLOCK_HZ = 500_000
 
 # name: (bytes, nominal T-states on a real Z80, note)
@@ -28,12 +29,12 @@ BASIC = ['inc_a', 'ld_a_hl', 'ld_hl_a', 'inc_hl']
 
 
 def period(clock_hz):
-    return SYS_HZ // clock_hz
+    return TICK_HZ // clock_hz
 
 
 def word(clock_hz, n, phase16, width_cycles):
     """event_pulse.pio arm word: T-state n, phase16/16 of a period later,
-    low for width_cycles system clocks."""
+    low for width_cycles 150 MHz ticks."""
     p = period(clock_hz)
     fine = round(phase16 * p / 16)
     width = max(0, min(4095, round(width_cycles / 4) - 1))

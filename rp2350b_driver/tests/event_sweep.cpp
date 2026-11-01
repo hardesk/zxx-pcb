@@ -7,7 +7,11 @@
 // that fetch's M1 rise, not to firmware latency. RESET is driven by PIO2,
 // INT/NMI by PIO1; neither shares an SM or instruction space with the bus.
 // Ground truth for the host is a one-shot GPIO capture (GPIO0..47 every
-// four system clocks) starting at the marker fetch, plus the bus log.
+// four ticks) starting at the marker fetch, plus the bus log.
+//
+// Pulser and capture run on 150 MHz ticks whatever clk_sys is (their PIO
+// dividers scale with it), so pulse words from event_sweep_cases.py and the
+// 26.67 ns capture resolution do not change; only the bus service speeds up.
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
@@ -30,6 +34,14 @@ enum : unsigned {
     kHoldRead = 18, kVector = 19,
 };
 constexpr uint16_t kMarker = 0x0200;
+constexpr uint32_t kTickHz = 150'000'000;
+
+// clk_sys cycles per 150 MHz tick (2 at 300 MHz).
+unsigned tick_div() {
+    const uint32_t sys = clock_get_hz(clk_sys);
+    if (sys % kTickHz) panic("clk_sys must be a multiple of 150 MHz");
+    return sys / kTickHz;
+}
 
 class Capture {
     static constexpr unsigned count = 8192;
@@ -48,7 +60,7 @@ class Capture {
         sm_config_set_in_pin_count(&c, 32);
         sm_config_set_in_shift(&c, true, true, 32);
         sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_RX);
-        sm_config_set_clkdiv(&c, 4.0f);
+        sm_config_set_clkdiv(&c, float(4 * tick_div()));
         pio_sm_init(pio, sm, offset, &c);
         return sm;
     }
@@ -85,8 +97,8 @@ public:
         const unsigned n = nlow < nhigh ? nlow : nhigh;
         unsigned mismatch = 0;
         for (unsigned i = 0; i < n; ++i) mismatch += (low_[i] >> 16) != (high_[i] & 0xffffu);
-        printf("timing begin hz=%lu clocks=4 count=%u overlap_mismatch=%u\n",
-               (unsigned long)clock_get_hz(clk_sys), n, mismatch);
+        printf("timing begin hz=%lu clocks=%u count=%u overlap_mismatch=%u\n",
+               (unsigned long)clock_get_hz(clk_sys), 4 * tick_div(), n, mismatch);
         for (unsigned i = 0; i < n; ++i)
             if (!i || i == n - 1 || low_[i] != low_[i - 1] || high_[i] != high_[i - 1])
                 printf("timing %u %08lx %08lx\n", i, (unsigned long)low_[i], (unsigned long)high_[i]);
@@ -107,6 +119,7 @@ struct Pulser {
         auto c = event_pulse_program_get_default_config(offset);
         sm_config_set_out_pins(&c, base_pin, pins);
         sm_config_set_out_shift(&c, true, false, 32);
+        sm_config_set_clkdiv(&c, float(tick_div()));
         pio_sm_init(pio, sm, offset, &c);
         const uint64_t mask = ((1ull << pins) - 1) << base_pin;
         pio_sm_set_pins_with_mask64(pio, sm, mask, mask);
