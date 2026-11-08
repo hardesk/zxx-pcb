@@ -1,4 +1,4 @@
-# Tape and TR-DOS disks over RTT
+# Tape, TR-DOS disks and screenshots over RTT
 
 `zx_media.py` (formerly `zx_tape.py`) uses only the Python
 standard library. Over channel 2 on TCP port 9092 it uploads a whole TAP file
@@ -27,13 +27,15 @@ zx> tape /path/to/game.zip       # first .tap inside, any subdirectory
 zx> mode fast
 zx> disk /path/to/demo.trd       # drive A
 zx> disk /path/to/game.scl B ro  # drive B, read-only
+zx> scrshot                      # zx-YYYYmmdd-HHMMSS.png in the current directory
+zx> scrshot shots/title.scr      # raw 6912-byte screen
 zx> status
 zx> quit
 ```
 
 Up/Down arrows recall command history on macOS/Linux through Python readline.
 History is kept for the current tool session. Tab completes commands and filenames
-after `tape ` and `disk `, including directories, `~/` paths and filenames containing spaces.
+after `tape `, `disk ` and `scrshot `, including directories, `~/` paths and filenames containing spaces.
 A Tab that cannot extend the line lists the choices by name, so `tape taps/` plus Tab
 shows everything in `taps/`.
 
@@ -44,6 +46,7 @@ forward-slash paths work in the interactive prompt on every platform.
 python3 tools/zx_media.py tape "my game.tap"
 python3 tools/zx_media.py disk demo.trd
 python3 tools/zx_media.py status
+python3 tools/zx_media.py scrshot title.png
 make disk DISK_FILE=demo.scl DRIVE=B
 ```
 
@@ -78,6 +81,14 @@ Keyboard channel 1 can remain connected while uploading or playing tape.
   active path; `fast_blocks`/`normal_blocks` count completed blocks since upload
   or rewind, so the requested mode can be distinguished from actual playback. States are `empty`,
   `uploading`, `armed`, `playing`, `stopped`, and `finished`.
+- `scrshot [file]` saves the screen the LCD shows: bank 5, or bank 7 while
+  the 128K shadow screen is selected. A `.scr` name writes the raw 6912
+  bytes (bitmap + attributes); any other name must end in `.png` and gets a
+  320x256 PNG with a 32-pixel border in the current border colour. FLASH
+  cells are drawn unswapped. Without a name the file is
+  `zx-YYYYmmdd-HHMMSS.png` in the current directory. The RP snapshots the
+  screen and border when the first chunk is requested, so a screen that
+  changes during the transfer (about 0.2 s) does not tear. The Z80 keeps running.
 - `quit`/closing the host tool leaves the uploaded tape and playback intact.
 
 For a small example, upload `tests/tape_hello.tap`; its BASIC program prints
@@ -197,6 +208,13 @@ keeps one request outstanding and retries timeouts up to three attempts.
 | 12h DISK COMMIT | empty; mounts after size/CRC check |
 | 13h DISK EJECT | drive u8 |
 | 14h DISK STATUS | empty |
+| 20h SCREEN | offset u16; binary reply, see below |
+
+SCREEN is the one opcode with a binary reply: ok u8, border u8 (0..7), screen
+bank u8 (5 or 7), 0 u8, offset u16, then up to 768 screen bytes. Offset 0
+copies the displayed screen and border into a snapshot on the RP; offsets
+768..6144 read that snapshot. ok is 0 for an offset past the screen, before
+any snapshot, or without a screen source.
 
 Disk replies list all four drives. The host keeps up to three disk chunks in
 flight (the RP's RTT down buffer is 8 KiB); replies arrive in order, and a lost

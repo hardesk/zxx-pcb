@@ -863,7 +863,9 @@ static __attribute__((noinline)) bool poll_z80_controls(Rp2350ZxEnv& zx,
     ZxKeyboardRtt& keyboard_rtt, ZxTapeRtt& tape_rtt, DebButton& reset_btn)
 {
     keyboard_rtt.poll(zx.keyboard);
-    tape_rtt.poll(zx.tape, &disk_store);
+    const ZxScreenSource screen{zx.display_screen.load(std::memory_order_acquire),
+                                uint8_t(zx.ula.border()), uint8_t(zx.paging_register() & 8 ? 7 : 5)};
+    tape_rtt.poll(zx.tape, &disk_store, &screen);
     zx.refresh_tape_view();
     disk_flush_timer.poll(disk_store, beta_disk);
     const bool keyboard_reset = keyboard_rtt.take_reset_request();

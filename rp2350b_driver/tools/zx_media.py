@@ -4,6 +4,7 @@
 Uploads a buffered TAP and controls its playback, and mounts TRD/SCL disk
 images in drives A..D (stored in RP flash, so they survive an RP reset).
 Either may also be the first matching file anywhere inside a .zip.
+`scrshot` saves the displayed Spectrum screen as PNG or raw .scr.
 Run without a command for an interactive prompt. Python standard library only.
 """
 import argparse
@@ -36,22 +37,32 @@ DRIVES = 'ABCD'
 PROMPT = 'zx> '
 COMMANDS = ('tape <tap|zip-file>, stop, rewind, reset, mode normal|fast, '
             'disk <trd|scl|zip-file> [A|B|C|D] [ro], eject [A|B|C|D], blank [A|B|C|D] [label], '
-            'disks, status, quit')
+            'disks, scrshot [file.png|file.scr], status, quit')
 
 # TR-DOS geometry: 80 cylinders x 2 sides x 16 sectors of 256 bytes.
 SECTOR = 256
 TRD_SIZE = 80 * 2 * 16 * SECTOR
 TRD_SECTORS = TRD_SIZE // SECTOR
 
+# Screenshots: the 6912-byte screen in 768-byte chunks, PNG with a border.
+SCREEN_SIZE = 6912
+SCREEN_CHUNK = 768
+PNG_BORDER = 32
+# Spectrum colours 0..7 normal, 8..15 BRIGHT (black stays black).
+PALETTE = [(0, 0, 0), (0, 0, 0xd7), (0xd7, 0, 0), (0xd7, 0, 0xd7),
+           (0, 0xd7, 0), (0, 0xd7, 0xd7), (0xd7, 0xd7, 0), (0xd7, 0xd7, 0xd7),
+           (0, 0, 0), (0, 0, 0xff), (0xff, 0, 0), (0xff, 0, 0xff),
+           (0, 0xff, 0), (0, 0xff, 0xff), (0xff, 0xff, 0), (0xff, 0xff, 0xff)]
+
 
 def command_completions(line):
     """Complete the whole command, quoting paths so shlex can read them back."""
-    commands = ('tape ', 'disk ', 'eject', 'blank', 'disks', 'stop', 'rewind', 'status', 'reset',
-                'mode normal', 'mode fast', 'quit')
-    verb = next((v for v in ('tape ', 'disk ') if line.startswith(v)), None)
+    commands = ('tape ', 'disk ', 'eject', 'blank', 'disks', 'scrshot ', 'stop', 'rewind', 'status',
+                'reset', 'mode normal', 'mode fast', 'quit')
+    verb = next((v for v in ('tape ', 'disk ', 'scrshot ') if line.startswith(v)), None)
     if verb is None:
         return [command for command in commands if command.startswith(line)]
-    raw = line[5:].lstrip()
+    raw = line[len(verb):].lstrip()
     try:
         words = shlex.split(raw)
     except ValueError:
@@ -85,7 +96,7 @@ def show_choices(line, matches):
     names = []
     for match in matches:
         words = shlex.split(match)
-        if words[0] in ('tape', 'disk') and len(words) == 2:
+        if words[0] in ('tape', 'disk', 'scrshot') and len(words) == 2:
             path = words[1]
             match = path.rstrip('/').rsplit('/', 1)[-1] + ('/' if path.endswith('/') else '')
         names.append(match)
@@ -125,6 +136,39 @@ def setup_terminal():
         readline.parse_and_bind('bind ^I rl_complete')
     else:
         readline.parse_and_bind('tab: complete')
+
+
+def screen_png(screen, border):
+    """PNG of a 6912-byte Spectrum screen (FLASH shown unswapped), framed by
+    PNG_BORDER pixels of the border colour."""
+    width, height = 256 + 2 * PNG_BORDER, 192 + 2 * PNG_BORDER
+    edge = bytes(PALETTE[border & 7]) * PNG_BORDER
+    rows = []
+    for _ in range(PNG_BORDER):
+        rows.append(b'\0' + bytes(PALETTE[border & 7]) * width)
+    for y in range(192):
+        # Bitmap address: y7 y6 y2 y1 y0 y5 y4 y3 x4..x0.
+        line = ((y & 0xc0) << 5) | ((y & 7) << 8) | ((y & 0x38) << 2)
+        row = bytearray(b'\0' + edge)
+        for column in range(32):
+            attribute = screen[6144 + (y >> 3) * 32 + column]
+            bright = 8 if attribute & 0x40 else 0
+            ink = bytes(PALETTE[(attribute & 7) | bright])
+            paper = bytes(PALETTE[((attribute >> 3) & 7) | bright])
+            bits = screen[line + column]
+            for bit in range(7, -1, -1):
+                row += ink if bits >> bit & 1 else paper
+        row += edge
+        rows.append(bytes(row))
+    rows.extend(rows[:PNG_BORDER])
+
+    def chunk(kind, data):
+        return (struct.pack('>I', len(data)) + kind + data
+                + struct.pack('>I', zlib.crc32(kind + data)))
+    return (b'\x89PNG\r\n\x1a\n'
+            + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(b''.join(rows), 9))
+            + chunk(b'IEND', b''))
 
 
 def frame(op, sequence, payload=b''):
@@ -273,7 +317,7 @@ class MediaClient:
         self.sequence = secrets.randbits(32)
         self.buffer = bytearray()
 
-    def read_reply(self, op, sequence):
+    def read_reply(self, op, sequence, raw=False):
         while True:
             while len(self.buffer) >= 2 and self.buffer[:2] != b'ZT':
                 del self.buffer[0]
@@ -289,20 +333,24 @@ class MediaClient:
                     if zlib.crc32(data[:-4]) != int.from_bytes(data[-4:], 'little'):
                         continue
                     if response_op == op | 0x80 and response_seq == sequence:
-                        return json.loads(data[HEADER.size:-4])
+                        payload = data[HEADER.size:-4]
+                        return payload if raw else json.loads(payload)
                     continue
             data = self.sock.recv(4096)
             if not data:
                 raise ConnectionError('RTT server disconnected')
             self.buffer.extend(data)
 
-    def request(self, op, payload=b''):
+    def request(self, op, payload=b'', raw=False):
+        """Send with retries; a JSON reply must say ok. raw returns the bytes."""
         self.sequence = (self.sequence + 1) & 0xffffffff
         data = frame(op, self.sequence, payload)
         for attempt in range(3):
             self.sock.sendall(data)
             try:
-                result = self.read_reply(op, self.sequence)
+                result = self.read_reply(op, self.sequence, raw)
+                if raw:
+                    return result
                 if not result.get('ok'):
                     raise ValueError(f'RP rejected command: {result}')
                 return result
@@ -363,6 +411,26 @@ class MediaClient:
         print(f'Mounted in drive {DRIVES[drive]} in {elapsed:.1f} s ({len(data)/1024/elapsed:.1f} KiB/s).')
         return result
 
+    def screenshot(self, filename=None):
+        """Save the displayed screen: .scr is the raw 6912 bytes, otherwise PNG.
+        Offset 0 makes the RP snapshot the screen; later chunks read that copy."""
+        if filename is None:
+            filename = time.strftime('zx-%Y%m%d-%H%M%S.png')
+        path = Path(filename).expanduser()
+        if path.suffix.lower() not in ('.png', '.scr'):
+            raise ValueError('Usage: scrshot [file.png|file.scr]')
+        screen = bytearray()
+        for offset in range(0, SCREEN_SIZE, SCREEN_CHUNK):
+            reply = self.request(0x20, struct.pack('<H', offset), raw=True)
+            if len(reply) < 6 or not reply[0]:
+                raise ValueError('RP rejected the screenshot (firmware without scrshot support?)')
+            border, bank, reply_offset = reply[1], reply[2], int.from_bytes(reply[4:6], 'little')
+            if reply_offset != offset or len(reply) != 6 + min(SCREEN_CHUNK, SCREEN_SIZE - offset):
+                raise ValueError(f'Bad screenshot reply at offset {offset}')
+            screen += reply[6:]
+        path.write_bytes(bytes(screen) if path.suffix.lower() == '.scr' else screen_png(screen, border))
+        print(f'Saved {path} (screen bank {bank}, border {border}).')
+
     def command(self, arguments):
         if not arguments:
             return
@@ -387,6 +455,9 @@ class MediaClient:
             return
         if name == 'disks' and not rest:
             print(format_disks(self.request(0x14)))
+            return
+        if name == 'scrshot' and len(rest) <= 1:
+            self.screenshot(rest[0] if rest else None)
             return
         if name == 'tape' and len(rest) == 1:
             result = self.tape(rest[0])

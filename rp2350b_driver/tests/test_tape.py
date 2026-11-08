@@ -153,6 +153,33 @@ int main() {
     assert(!protocol.take_reset_request());assert(t.has_tape());
     assert(std::string(t.state_name())=="stopped" && std::string(t.mode_name())=="fast");
     feed(reset,sizeof(reset),904);assert(!protocol.take_reset_request()); // ACK retry must not reset twice.
+    // SCREEN: offset 0 snapshots screen and border; later chunks read the
+    // snapshot even if the Z80 changes the screen meanwhile.
+    {
+        ZxTapeProtocol ps; std::vector<uint8_t> screen(6912), got;
+        for(unsigned i=0;i<screen.size();++i) screen[i]=uint8_t(i*7+i/256);
+        ZxScreenSource source{screen.data(),3,7};
+        const uint8_t shots[][16]={SCREENFRAMES};
+        auto shot=[&](const uint8_t* f,const ZxScreenSource* src) {
+            response.clear();
+            for(unsigned i=0;i<16;++i) ps.feed(f[i],2000,t,reply,nullptr,nullptr,src);
+            assert(response.size()>=20 && response[3]==0xa0);
+            return std::vector<uint8_t>(response.begin()+10,response.end()-4);
+        };
+        assert(shot(shots[1],&source)[0]==0); // no snapshot yet
+        for(unsigned k=0;k<9;++k) {
+            const auto r=shot(shots[k],&source);
+            assert(r[0]==1 && r[1]==3 && r[2]==7 && (r[4]|r[5]<<8)==k*768 && r.size()==6+768);
+            got.insert(got.end(),r.begin()+6,r.end());
+            if(k==0) { screen.assign(6912,0xff); source.border=5; } // Z80 writes mid-transfer
+        }
+        assert(got.size()==6912);
+        for(unsigned i=0;i<got.size();++i) assert(got[i]==uint8_t(i*7+i/256));
+        assert(shot(shots[9],&source)[0]==0); // offset past the screen
+        ZxTapeProtocol none; response.clear();
+        for(unsigned i=0;i<16;++i) none.feed(shots[0][i],2000,t,reply,nullptr);
+        assert(response.size()==20 && response[10]==0); // no screen source
+    }
     // Corrupt packet, noise, and truncated header resynchronize before a status.
     ZxTapeProtocol p2;response.clear();
     auto corrupt=std::vector<uint8_t>(begin,begin+sizeof(begin));corrupt.back()^=1;
@@ -164,6 +191,7 @@ int main() {
     assert(!response.empty() && response[3]==0x86);
 }
 '''
+source=source.replace('SCREENFRAMES',','.join('{'+','.join(str(x) for x in sender.frame(0x20,100+k,(k*768).to_bytes(2,'little')))+'}' for k in range(10)))
 for key,data in [('TAP',tap),('BEGIN',frames[0]),('CHUNK',frames[1]),('COMMIT',frames[2]),('STATUS',sender.frame(6,4)),('FASTMODE',sender.frame(7,5,b'\x01')),('BADMODE',sender.frame(7,6,b'\x02')),('BADRESETFRAME',sender.frame(8,8,b'\x00')),('RESETFRAME',sender.frame(8,7))]:
     source=source.replace(key,','.join(str(x) for x in data))
 with tempfile.TemporaryDirectory() as temp:

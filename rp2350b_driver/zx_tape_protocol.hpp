@@ -7,9 +7,19 @@
 
 // ZT, version=1, opcode, sequence:u32, length:u16, payload, CRC32(header+payload).
 // Responses use opcode|0x80 and a JSON payload. One request is outstanding.
-// Opcodes 1..8 control the tape, 0x10..0x14 the TR-DOS disk store.
+// Opcodes 1..8 control the tape, 0x10..0x14 the TR-DOS disk store, 0x20
+// reads the displayed screen (the one binary reply).
+
+// The screen the LCD shows (bank 5, or 7 for the 128K shadow screen) and
+// the ULA border colour, for the screenshot opcode.
+struct ZxScreenSource {
+    const volatile uint8_t* screen;
+    uint8_t border, bank;
+};
+
 class ZxTapeProtocol {
 public:
+    static constexpr unsigned screen_size=6912, screen_chunk=768;
     // Tape chunks carry 512 data bytes, disk chunks up to 2048.
     static constexpr unsigned max_payload=2052, max_frame=10+max_payload+4, max_reply=900;
     using Reply=void(*)(const uint8_t*,unsigned,void*);
@@ -17,7 +27,7 @@ public:
         const bool requested=reset_requested_; reset_requested_=false; return requested;
     }
     void feed(uint8_t byte, uint32_t now, ZxTape& tape, Reply reply, void* context,
-              ZxDiskStore* disks=nullptr) {
+              ZxDiskStore* disks=nullptr, const ZxScreenSource* screen=nullptr) {
         if (used_ && uint32_t(now-last_byte_)>400) used_=0;
         last_byte_=now;
         input_[used_++]=byte;
@@ -34,7 +44,7 @@ public:
                 u32(input_+total-4)==last_crc_) {
                 reply(output_,output_size_,context);
             } else {
-                handle(tape,disks,seq,input_[3],input_+10,n,reply,context);
+                handle(tape,disks,screen,seq,input_[3],input_+10,n,reply,context);
                 last_seq_=seq; last_op_=input_[3]; last_crc_=u32(input_+total-4); cached_=true;
             }
             discard(total);
@@ -42,6 +52,8 @@ public:
     }
 private:
     uint8_t input_[max_frame]{}, output_[max_reply]{};
+    uint8_t snapshot_[screen_size]{}, snapshot_border_=0, snapshot_bank_=0;
+    bool snapshot_valid_=false;
     unsigned used_=0, output_size_=0;
     uint32_t last_byte_=0,last_seq_=0,last_crc_=0;
     uint8_t last_op_=0;
@@ -51,8 +63,9 @@ private:
     static uint32_t u32(const uint8_t* p) { return u16(p) | (uint32_t(u16(p+2))<<16); }
     static void put32(uint8_t* p,uint32_t v) { for(unsigned i=0;i<4;++i) p[i]=v>>(i*8); }
     void discard(unsigned n) { used_-=n; memmove(input_,input_+n,used_); }
-    void handle(ZxTape& tape,ZxDiskStore* disks,uint32_t seq,uint8_t op,const uint8_t* p,unsigned n,Reply reply,void* context) {
+    void handle(ZxTape& tape,ZxDiskStore* disks,const ZxScreenSource* screen,uint32_t seq,uint8_t op,const uint8_t* p,unsigned n,Reply reply,void* context) {
         if (op>=0x10 && op<=0x14) { handle_disk(disks,seq,op,p,n,reply,context); return; }
+        if (op==0x20) { handle_screen(screen,seq,op,p,n,reply,context); return; }
         bool ok=false;
         switch(op) {
         case 1: ok=n==8 && tape.begin(u32(p),u32(p+4)); break;
@@ -99,6 +112,24 @@ private:
         }
         length+=snprintf(out+length,room-length,"}");
         send(seq,op,length,reply,context);
+    }
+    // 20 SCREEN offset u16. Offset 0 snapshots the displayed screen and border,
+    // so the chunks of one screenshot cannot tear; later offsets read that
+    // snapshot. Binary reply: ok u8, border u8, bank u8, 0 u8, offset u16,
+    // then up to 768 screen bytes.
+    void handle_screen(const ZxScreenSource* screen,uint32_t seq,uint8_t op,const uint8_t* p,unsigned n,Reply reply,void* context) {
+        const unsigned offset=n==2 ? u16(p) : screen_size;
+        if (screen && screen->screen && offset==0) {
+            for (unsigned i=0;i<screen_size;++i) snapshot_[i]=screen->screen[i];
+            snapshot_border_=screen->border; snapshot_bank_=screen->bank; snapshot_valid_=true;
+        }
+        const bool ok=snapshot_valid_ && offset<screen_size;
+        const unsigned count=ok ? std::min(screen_chunk,screen_size-offset) : 0;
+        uint8_t* out=output_+10;
+        out[0]=ok; out[1]=snapshot_border_; out[2]=snapshot_bank_; out[3]=0;
+        out[4]=uint8_t(offset); out[5]=uint8_t(offset>>8);
+        if (count) memcpy(out+6,snapshot_+offset,count);
+        send(seq,op,int(6+count),reply,context);
     }
     void send(uint32_t seq,uint8_t op,int length,Reply reply,void* context) {
         const unsigned len=length>0 ? std::min<unsigned>(unsigned(length),sizeof(output_)-15) : 0;
