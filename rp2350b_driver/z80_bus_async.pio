@@ -46,8 +46,11 @@ wait_end:
 ; WAIT is sampled one T after RD falls, so this path is a single WAIT on RD.
 .wrap_target
     wait 1 gpio 25 ; /RESET: ignore all requests while reset is asserted
-    wait 0 gpio 30 ; /RD falls
-    mov isr, pins  ; one cycle later: MREQ/IORQ (same RZ80 clock edge) are settled
+    wait 0 gpio 30 [9] ; /RD falls; let the strobes and address settle
+    mov isr, pins  ; ~33 ns later at 300 MHz: RZ80 switches the address, MREQ
+                   ; (or IORQ) and RD on the same clock edge, and pad and
+                   ; wiring skew between them is a few ns, so sampling one
+                   ; cycle after RD can catch MREQ still high or the old address
     push block
     wait 1 gpio 30 ; /RD rises only after the reply has released WAIT
 .wrap
