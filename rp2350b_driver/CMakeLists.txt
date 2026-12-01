@@ -168,4 +168,8 @@ option(ZX_BUS_ANOMALY "Check bus requests against tests/bus_soak.py's soak progr
 if (ZX_BUS_ANOMALY)
     target_compile_definitions(rp2350_driver PRIVATE ZX_BUS_ANOMALY=1)
 endif()
+option(ZX_NO_FRAME_INT "Debug: never start the 50 Hz INT pulse (isolates the INT line)" OFF)
+if (ZX_NO_FRAME_INT)
+    target_compile_definitions(rp2350_driver PRIVATE ZX_NO_FRAME_INT=1)
+endif()
 pico_add_extra_outputs(rp2350_driver)

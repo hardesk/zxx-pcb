@@ -897,7 +897,9 @@ static void __no_inline_not_in_flash_func(reset_on_next_request)(Rp2350ZxEnv& zx
     request_io.write_reply(zx.service_pio_request(request));
     zx.reset_machine();
     bus.end_reset();
+#ifndef ZX_NO_FRAME_INT
     frame_interrupt.start(kZ80ClockHz);
+#endif
 }
 
 // SRAM avoids flash-cache misses in the request-to-reply path. Tape/RTT
@@ -1086,7 +1088,9 @@ int main()
     // Optional hardware 50 Hz active-low INT on GPIO32. At 5 MHz the
     // 32-T-state pulse rounds up to 7 us; no main-loop polling is needed.
     Z80FrameInterrupt frame_interrupt;
+#ifndef ZX_NO_FRAME_INT // Debug builds only: isolates the INT line.
     frame_interrupt.start(kZ80ClockHz); // Required by the ROM keyboard scanner.
+#endif
     // frame_interrupt.stop(); // Use before a later reset if interrupts were enabled.
 
     run_z80_bus(zx, bus, keyboard_rtt, tape_rtt, frame_interrupt, kZ80ClockHz);
