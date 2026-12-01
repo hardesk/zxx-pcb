@@ -58,11 +58,11 @@ void AsyncBusDriver::init(uint32_t z80_hz)
                    &bus_pio_->rxf[read_detector_sm_], &bus_pio_->txf[bus_sm_], write_empty,
                    write_empty | (1u << (PIO_FSTAT_RXEMPTY_LSB + read_detector_sm_))};
 
-    const uint bus_offset = pio_add_program(bus_pio_, &z80_async_bus_program);
+    bus_offset_ = pio_add_program(bus_pio_, &z80_async_bus_program);
     const uint clock_offset = pio_add_program(clock_pio_, &z80_async_clock_program);
-    const uint guard_offset = pio_add_program(clock_pio_, &z80_async_guard_program);
-    const uint detector_offset = pio_add_program(bus_pio_, &z80_async_detector_program);
-    const uint read_detector_offset = pio_add_program(bus_pio_, &z80_async_read_detector_program);
+    guard_offset_ = pio_add_program(clock_pio_, &z80_async_guard_program);
+    detector_offset_ = pio_add_program(bus_pio_, &z80_async_detector_program);
+    read_detector_offset_ = pio_add_program(bus_pio_, &z80_async_read_detector_program);
 
     assign_async_bus_pins(bus_pio_, clock_pio_);
 
@@ -74,7 +74,7 @@ void AsyncBusDriver::init(uint32_t z80_hz)
     hard_assert(clock_divider >= 1.0f && clock_divider < 65536.0f);
     sm_config_set_clkdiv(&clock_config, clock_divider);
 
-    pio_sm_config guard_config = z80_async_guard_program_get_default_config(guard_offset);
+    pio_sm_config guard_config = z80_async_guard_program_get_default_config(guard_offset_);
     sm_config_set_set_pins(&guard_config, pWAIT, 1);
     sm_config_set_clkdiv(&guard_config, 1.0f);
     sm_config_set_in_pins(&guard_config, pIORQ);
@@ -83,19 +83,19 @@ void AsyncBusDriver::init(uint32_t z80_hz)
     sm_config_set_jmp_pin(&guard_config, pRD); // RD low asserts WAIT
 
 
-    pio_sm_config detector_config = z80_async_detector_program_get_default_config(detector_offset);
+    pio_sm_config detector_config = z80_async_detector_program_get_default_config(detector_offset_);
     sm_config_set_in_pins(&detector_config, pD0);
     sm_config_set_in_pin_count(&detector_config, 32);
     sm_config_set_out_shift(&detector_config, true, false, 32);
     sm_config_set_clkdiv(&detector_config, 1.0f);
 
     pio_sm_config read_detector_config =
-        z80_async_read_detector_program_get_default_config(read_detector_offset);
+        z80_async_read_detector_program_get_default_config(read_detector_offset_);
     sm_config_set_in_pins(&read_detector_config, pD0);
     sm_config_set_in_pin_count(&read_detector_config, 32);
     sm_config_set_clkdiv(&read_detector_config, 1.0f);
 
-    pio_sm_config bus_config = z80_async_bus_program_get_default_config(bus_offset);
+    pio_sm_config bus_config = z80_async_bus_program_get_default_config(bus_offset_);
     sm_config_set_in_pins(&bus_config, pD0);
     sm_config_set_in_pin_count(&bus_config, 32);
     sm_config_set_out_pins(&bus_config, pD0, 8);
@@ -103,11 +103,11 @@ void AsyncBusDriver::init(uint32_t z80_hz)
     sm_config_set_clkdiv(&bus_config, 1.0f);
 
     pio_interrupt_clear(clock_pio_, kDataReadyIrq);
-    pio_sm_init(bus_pio_, detector_sm_, detector_offset, &detector_config);
-    pio_sm_init(bus_pio_, read_detector_sm_, read_detector_offset, &read_detector_config);
-    pio_sm_init(bus_pio_, bus_sm_, bus_offset, &bus_config);
+    pio_sm_init(bus_pio_, detector_sm_, detector_offset_, &detector_config);
+    pio_sm_init(bus_pio_, read_detector_sm_, read_detector_offset_, &read_detector_config);
+    pio_sm_init(bus_pio_, bus_sm_, bus_offset_, &bus_config);
     pio_sm_init(clock_pio_, clock_sm_, clock_offset, &clock_config);
-    pio_sm_init(clock_pio_, wait_sm_, guard_offset, &guard_config);
+    pio_sm_init(clock_pio_, wait_sm_, guard_offset_, &guard_config);
 
     pio_sm_set_pins_with_mask(clock_pio_, clock_sm_, 0, 1u << pCLK);
     pio_sm_set_pins_with_mask64(clock_pio_, wait_sm_, 1ull << pWAIT, 1ull << pWAIT);
@@ -130,11 +130,47 @@ void AsyncBusDriver::begin_reset()
     gpio_put(pRESET, false);
 }
 
+// Restart the request/reply machinery from scratch, as init() left it. Every
+// synchronous request gets exactly one reply; a bus glitch (or a RESET that
+// cuts a transfer short) can break that pairing, and then each read is
+// answered with the previous request's reply until something resets the
+// state machines. Called with RESET asserted, so the RZ80 makes no requests;
+// the clock keeps running, as the reset needs it.
+void AsyncBusDriver::resync()
+{
+    const uint32_t bus_mask =
+        (1u << bus_sm_) | (1u << detector_sm_) | (1u << read_detector_sm_);
+    pio_set_sm_mask_enabled(bus_pio_, bus_mask, false);
+    pio_sm_set_enabled(clock_pio_, wait_sm_, false);
+
+    // Stop driving the data bus and release WAIT before restarting.
+    pio_sm_set_consecutive_pindirs(bus_pio_, bus_sm_, pD0, 8, false);
+    pio_sm_set_pins_with_mask64(clock_pio_, wait_sm_, 1ull << pWAIT, 1ull << pWAIT);
+
+    const struct { PIO pio; uint sm, offset; } sms[] = {
+        {bus_pio_, bus_sm_, bus_offset_},
+        {bus_pio_, detector_sm_, detector_offset_},
+        {bus_pio_, read_detector_sm_, read_detector_offset_},
+        {clock_pio_, wait_sm_, guard_offset_},
+    };
+    for (const auto& s : sms) {
+        pio_sm_clear_fifos(s.pio, s.sm);   // stale requests and replies
+        pio_sm_restart(s.pio, s.sm);       // shift counters, stalls, delays
+        pio_sm_exec(s.pio, s.sm, pio_encode_jmp(s.offset));
+    }
+    pio_interrupt_clear(clock_pio_, kDataReadyIrq); // a release nobody waited for
+
+    // Same order as init(): the WAIT guard first.
+    pio_sm_set_enabled(clock_pio_, wait_sm_, true);
+    pio_set_sm_mask_enabled(bus_pio_, bus_mask, true);
+}
+
 void AsyncBusDriver::end_reset()
 {
     // Hold for at least eight clocks (and at least 10 us). The Z80 requires
     // three complete clocks, so this leaves margin at any configured rate.
     busy_wait_us_32(reset_hold_us_);
+    resync();
 
     // Deassert during the low phase, comfortably before the next rising edge.
     while (!gpio_get(pCLK))

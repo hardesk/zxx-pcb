@@ -129,6 +129,8 @@ public:
     __attribute__((always_inline)) void write_reply(uint32_t reply) { fifo_access().write_reply(reply); }
 
 private:
+    void resync();
+
     PIO bus_pio_ = pio0;
     PIO clock_pio_ = pio1;
     uint clock_sm_ = 0;
@@ -136,6 +138,10 @@ private:
     uint detector_sm_ = 0;
     uint read_detector_sm_ = 0;
     uint bus_sm_ = 0;
+    uint bus_offset_ = 0;
+    uint guard_offset_ = 0;
+    uint detector_offset_ = 0;
+    uint read_detector_offset_ = 0;
     uint32_t reset_hold_us_ = 10;
     FifoAccess fifo_access_{};
 };
