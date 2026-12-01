@@ -40,6 +40,10 @@ static_assert(sizeof(rambo_scr) == 6912 && sizeof(gameover_scr) == 6912
 #ifndef Z80_WAIT_CAPTURE
 #include <pico/multicore.h>
 #include "zxdisplay.hpp"
+#ifdef ZX_BUS_ANOMALY
+#include "bus_anomaly.hpp"
+volatile BusAnomalyLog bus_anomaly{0x4d4e4142u};
+#endif
 #include <atomic>
 
 namespace {
@@ -921,6 +925,9 @@ static void __no_inline_not_in_flash_func(run_z80_bus)(Rp2350ZxEnv& zx,
     auto& request_io = bus;
 #endif
     const auto fast_reads = zx.fast_reads();
+#ifdef ZX_BUS_ANOMALY
+    BusAnomalyChecker anomaly;
+#endif
     while (true) {
         const z80pio::BusRequest request = request_io.read_request();
 #ifdef Z80_BUS_CAPTURE
@@ -944,6 +951,9 @@ static void __no_inline_not_in_flash_func(run_z80_bus)(Rp2350ZxEnv& zx,
             // requested reset) only follows synchronous requests.
             if (!zx.fast_memory_write(request))
                 (void)zx.service_pio_request(request);
+#ifdef ZX_BUS_ANOMALY
+            anomaly.check(request, 0, zx.paging_register());
+#endif
             continue;
         } else {
             reply = zx.fast_memory_write(request) ? z80pio::write_reply()
@@ -954,6 +964,9 @@ static void __no_inline_not_in_flash_func(run_z80_bus)(Rp2350ZxEnv& zx,
             capture.start();
 #endif
         request_io.write_reply(reply);
+#ifdef ZX_BUS_ANOMALY
+        anomaly.check(request, uint8_t(reply), zx.paging_register());
+#endif
 #ifdef Z80_BUS_CAPTURE
         sio_hw->gpio_hi_clr = 1u << (pPIO_DEBUG - 32); // reply written
 #endif

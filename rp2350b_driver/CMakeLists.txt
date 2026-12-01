@@ -164,4 +164,8 @@ option(Z80_BUS_CAPTURE_PIO0 "Bus sampler on PIO0: GPIO0..31 incl. D and A0-7 (ne
 if (Z80_BUS_CAPTURE_PIO0)
     target_compile_definitions(rp2350_driver PRIVATE Z80_BUS_CAPTURE_PIO0=1)
 endif()
+option(ZX_BUS_ANOMALY "Check bus requests against tests/bus_soak.py's soak program (bus_anomaly.hpp)" OFF)
+if (ZX_BUS_ANOMALY)
+    target_compile_definitions(rp2350_driver PRIVATE ZX_BUS_ANOMALY=1)
+endif()
 pico_add_extra_outputs(rp2350_driver)
