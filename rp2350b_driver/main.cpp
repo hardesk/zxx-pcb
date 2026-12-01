@@ -44,6 +44,10 @@ static_assert(sizeof(rambo_scr) == 6912 && sizeof(gameover_scr) == 6912
 #include "bus_anomaly.hpp"
 volatile BusAnomalyLog bus_anomaly{0x4d4e4142u};
 #endif
+#ifdef ZX_BUS_DMA
+#include "bus_dma.hpp"
+volatile BusDmaCtl bus_dma{0x414d4442u};
+#endif
 #include <atomic>
 
 namespace {
@@ -930,7 +934,26 @@ static void __no_inline_not_in_flash_func(run_z80_bus)(Rp2350ZxEnv& zx,
 #ifdef ZX_BUS_ANOMALY
     BusAnomalyChecker anomaly;
 #endif
+#ifdef ZX_BUS_DMA
+    static_assert(Z80_BUS_MODE == Z80_BUS_MODE_ASYNC, "ZX_BUS_DMA needs the async bus");
+    BusDmaDevice dma;
+    // The loop's request handling, for requests the DMA device takes itself.
+    auto serve = [&](z80pio::BusRequest r) {
+        dma.note(r);
+        if (const uint8_t* block = Rp2350ZxEnv::fast_read_block(fast_reads, r))
+            request_io.write_reply(z80pio::read_reply(block[uint8_t(r.raw >> 8)]));
+        else if (r.posted_write()) {
+            if (!zx.fast_memory_write(r)) (void)zx.service_pio_request(r);
+        } else
+            request_io.write_reply(zx.fast_memory_write(r) ? z80pio::write_reply()
+                                                           : zx.service_pio_request(r));
+    };
+#endif
     while (true) {
+#ifdef ZX_BUS_DMA
+        if (dma.pending() && dma.poll(request_io, bus, serve))
+            continue;
+#endif
         const z80pio::BusRequest request = request_io.read_request();
 #ifdef Z80_BUS_CAPTURE
         sio_hw->gpio_hi_set = 1u << (pPIO_DEBUG - 32); // M33 owns the request
@@ -956,6 +979,9 @@ static void __no_inline_not_in_flash_func(run_z80_bus)(Rp2350ZxEnv& zx,
 #ifdef ZX_BUS_ANOMALY
             anomaly.check(request, 0, zx.paging_register());
 #endif
+#ifdef ZX_BUS_DMA
+            dma.after_reply(request);
+#endif
             continue;
         } else {
             reply = zx.fast_memory_write(request) ? z80pio::write_reply()
@@ -965,7 +991,13 @@ static void __no_inline_not_in_flash_func(run_z80_bus)(Rp2350ZxEnv& zx,
         if (capture_request < 8)
             capture.start();
 #endif
+#ifdef ZX_BUS_DMA
+        dma.before_reply(request);
+#endif
         request_io.write_reply(reply);
+#ifdef ZX_BUS_DMA
+        dma.after_reply(request);
+#endif
 #ifdef ZX_BUS_ANOMALY
         anomaly.check(request, uint8_t(reply), zx.paging_register());
 #endif
@@ -981,6 +1013,9 @@ static void __no_inline_not_in_flash_func(run_z80_bus)(Rp2350ZxEnv& zx,
         // of doing timer checks and RTT parsing in every stalled transaction.
         // A requested reset completes on the next transaction, off the hot path.
         if ((++housekeeping_divider & 255u) == 0 &&
+#ifdef ZX_BUS_DMA
+            !dma.pending() &&
+#endif
             poll_z80_controls(zx, keyboard_rtt, tape_rtt, reset_btn))
             reset_on_next_request(zx, bus, request_io, frame_interrupt, kZ80ClockHz);
     }
@@ -1093,5 +1128,8 @@ int main()
 #endif
     // frame_interrupt.stop(); // Use before a later reset if interrupts were enabled.
 
+#ifdef ZX_BUS_DMA
+    BusDmaDevice::init();
+#endif
     run_z80_bus(zx, bus, keyboard_rtt, tape_rtt, frame_interrupt, kZ80ClockHz);
 }

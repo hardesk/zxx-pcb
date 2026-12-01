@@ -172,4 +172,8 @@ option(ZX_NO_FRAME_INT "Debug: never start the 50 Hz INT pulse (isolates the INT
 if (ZX_NO_FRAME_INT)
     target_compile_definitions(rp2350_driver PRIVATE ZX_NO_FRAME_INT=1)
 endif()
+option(ZX_BUS_DMA "Debug: a DMA device that tests BUSREQ/BUSACK (bus_dma.hpp, tests/bus_dma.py)" OFF)
+if (ZX_BUS_DMA)
+    target_compile_definitions(rp2350_driver PRIVATE ZX_BUS_DMA=1)
+endif()
 pico_add_extra_outputs(rp2350_driver)
