@@ -24,6 +24,10 @@ void assign_async_bus_pins(PIO bus_pio, PIO clock_pio)
         pio_gpio_init(bus_pio, pin);
     }
     pio_gpio_init(clock_pio, pCLK);
+    // CLK stays at the pad default (4 mA, slow slew). 12 mA with fast slew
+    // sharpens its edges but rings on the cable to the FPGA board, and the
+    // RZ80 then sees extra clock edges: 26/100 boots failed (opcode fetches
+    // with RD but no MREQ), against 0/100 at the default.
 }
 
 } // namespace
