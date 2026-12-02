@@ -26,6 +26,7 @@
 
 #include <cstdint>
 #include <hardware/gpio.h>
+#include <hardware/pwm.h>
 #include <hardware/structs/m33.h>
 #include <hardware/timer.h>
 #include "z80_pins.hpp"
@@ -73,6 +74,21 @@ struct BusDmaCtl {
     uint32_t nmi_missed;
     uint32_t miss_info[4];     // per kept miss: INT at grant start | INT at release << 1 | requests seen << 8
     uint32_t miss_trace[4][64]; // the first 64 requests after that grant's release
+    // INT frames (the INT PWM's counter gives each request's place in the
+    // 20 ms frame, in PWM ticks; INT is low for ticks 0 .. int_width - 1).
+    uint32_t int_frames;       // frames that began while enabled
+    uint32_t int_missed;       // frames that ended without an INTA cycle
+    uint32_t int_ack_max;      // latest INTA, ticks into the frame
+    uint32_t int_width;        // INT pulse length, ticks (set at init)
+    uint32_t int_miss_frame[4];       // per kept miss: frame number
+    uint32_t int_miss_grants[4][4];   // grants near the pulse: start tick | end tick << 16
+    uint32_t int_miss_n[4];           // requests kept | grants kept << 8 | ticks INT was low with the Z80 on the bus << 16
+    uint32_t int_miss_raw[4][48];     // requests in ticks 0 .. kIntTraceTicks - 1
+    uint32_t int_miss_tick[4][48];
+    // Misses where the Z80 had the bus for at most kIntBusyTicks of the
+    // pulse: too short to be sure an instruction ended (the test loop's
+    // longest is 20 T = 5 us), so a real Z80 may miss them as well.
+    uint32_t int_missed_covered;
 };
 extern volatile BusDmaCtl bus_dma;
 }
@@ -86,6 +102,7 @@ public:
         m33_hw->dwt_ctrl |= M33_DWT_CTRL_CYCCNTENA_BITS;
         for (uint pin = pIORQ; pin <= pWR; ++pin) gpio_pull_up(pin);
         bus_dma.lat_min = ~0u;
+        bus_dma.int_width = pwm_hw->slice[kIntSlice].cc & 0xffffu;
     }
 
     bool pending() const { return pending_; }
@@ -114,14 +131,18 @@ public:
 
     // Every request, however it was served: count interrupt entries.
     __attribute__((always_inline)) void note(z80pio::BusRequest r) {
+        const uint32_t tick = frame_tick();
         if (r.m1() && (r.raw & (z80pio::kRawIorq | z80pio::kRawMreq | z80pio::kRawRd)) ==
-                          (z80pio::kRawMreq | z80pio::kRawRd))
+                          (z80pio::kRawMreq | z80pio::kRawRd)) {
             bus_dma.int_acks = bus_dma.int_acks + 1;        // M1 + IORQ: INTA
-        else if (r.m1() && r.mreq() && r.address() == 0x0066) {
+            int_acked_ = true;
+            if (synced_ && tick > bus_dma.int_ack_max) bus_dma.int_ack_max = tick;
+        } else if (r.m1() && r.mreq() && r.address() == 0x0066) {
             bus_dma.nmi_fetches = bus_dma.nmi_fetches + 1;
             nmi_expected_ = false;
         }
         if (nmi_expected_ && trace_n_ < 64) trace_[trace_n_++] = r.raw;
+        if (tick < kIntTraceTicks && int_n_ < 48) { int_raw_[int_n_] = r.raw; int_tick_[int_n_++] = tick; }
     }
 
     // With BUSREQ low: wait for a request (returns false: serve it) or for
@@ -156,7 +177,56 @@ private:
     static constexpr uint32_t kDriveMask = 0x00ffffffu | (0xfu << pIORQ); // D, A, strobes
     static constexpr uint32_t kStrobes = 0xfu << pIORQ;
 
+    static constexpr uint kIntSlice = 8;           // PWM slice of GPIO32 (INT)
+    static constexpr uint32_t kIntTraceTicks = 80; // 40 us: the pulse and what follows
+    static constexpr uint32_t kIntBusyTicks = 12;  // 6 us
+
+    // How long INT was low (ticks 0 .. width) with the Z80 on the bus, from
+    // the grants seen near the pulse (start tick | end tick << 16; a start
+    // after the end means the grant began in the previous frame).
+    uint32_t int_bus_ticks() const {
+        const uint32_t width = bus_dma.int_width;
+        uint32_t covered = 0;
+        for (uint32_t i = 0; i < int_grants_; ++i) {
+            const uint32_t t0 = int_grant_[i] & 0xffffu, t1 = int_grant_[i] >> 16;
+            const uint32_t a = t1 < t0 ? 0 : t0, b = t1 < width ? t1 : width;
+            if (b > a) covered += b - a;
+        }
+        return covered < width ? width - covered : 0;
+    }
+
     static uint32_t cycles() { return m33_hw->dwt_cyccnt; }
+
+    // The INT PWM's counter; a smaller value than last time means a new frame.
+    uint32_t frame_tick() {
+        const uint32_t tick = pwm_hw->slice[kIntSlice].ctr;
+        if (tick < last_tick_) new_frame();
+        last_tick_ = tick;
+        return tick;
+    }
+    void new_frame() {
+        volatile BusDmaCtl& c = bus_dma;
+        if (!c.enable) { synced_ = false; }
+        else if (!synced_) synced_ = true;          // the first whole frame starts now
+        else {
+            if (!int_acked_) {
+                const uint32_t k = c.int_missed, on_bus = int_bus_ticks();
+                if (on_bus <= kIntBusyTicks) c.int_missed_covered = c.int_missed_covered + 1;
+                if (k < 4) {
+                    c.int_miss_frame[k] = c.int_frames;
+                    c.int_miss_n[k] = int_n_ | int_grants_ << 8 | on_bus << 16;
+                    for (uint32_t i = 0; i < 4; ++i) c.int_miss_grants[k][i] = i < int_grants_ ? int_grant_[i] : 0;
+                    for (uint32_t i = 0; i < 48; ++i) {
+                        c.int_miss_raw[k][i] = i < int_n_ ? int_raw_[i] : 0;
+                        c.int_miss_tick[k][i] = i < int_n_ ? int_tick_[i] : 0;
+                    }
+                }
+                c.int_missed = k + 1;
+            }
+        }
+        if (synced_) c.int_frames = c.int_frames + 1;
+        int_acked_ = false; int_n_ = 0; int_grants_ = 0;
+    }
     static bool io_idle(const z80pio::AsyncBusDriver::FifoAccess& io) {
         return (*io.status & io.both_empty) == io.both_empty;
     }
@@ -221,7 +291,9 @@ private:
     // an instruction only. A pulse that starts and ends inside the grant is
     // one it cannot see; one that started before the grant and ends inside
     // it is lost unless an instruction ended before the grant; one still low
-    // at the release is taken.
+    // at the release is taken only if an instruction ends before it rises.
+    // (These counts are approximate: a pulse that rises between the end of
+    // the hold and BUSACK is in neither. The INT frame trace is exact.)
     void hold(uint32_t until, bool& int_was_high, bool& int_fell) {
         volatile BusDmaCtl& c = bus_dma;
         while (int32_t(cycles() - until) < 0) {
@@ -251,6 +323,7 @@ private:
             c.nmi_missed = k + 1;
             nmi_expected_ = false;
         }
+        const uint32_t g_tick0 = frame_tick();
         bool int_was_high = gpio_get(pINT), int_fell = false;
         const bool int_low_at_start = !int_was_high;
 
@@ -304,8 +377,13 @@ private:
             trace_info_ = uint32_t(int_low_at_start) | uint32_t(!gpio_get(pINT)) << 1;
         }
         release();
+        const uint32_t g_tick1 = frame_tick();
+        if ((g_tick0 < kIntTraceTicks || g_tick1 < kIntTraceTicks || g_tick1 < g_tick0) && int_grants_ < 4)
+            int_grant_[int_grants_++] = g_tick0 | g_tick1 << 16;
     }
 
+    bool synced_ = false, int_acked_ = false;
+    uint32_t last_tick_ = 0, int_n_ = 0, int_grants_ = 0, int_grant_[4]{}, int_raw_[48]{}, int_tick_[48]{};
     bool pending_ = false, in_wait_ = false, armed_ = false, nmi_expected_ = false;
     uint32_t trace_[64]{}, trace_n_ = 0, trace_info_ = 0;
     uint32_t t_request_ = 0, count_ = 0, next_ = 1000, rng_ = 12345, wait_toggle_ = 0;

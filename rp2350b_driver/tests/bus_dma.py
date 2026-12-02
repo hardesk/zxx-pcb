@@ -15,11 +15,12 @@ Scenarios (each --seconds long):
   wait    every other grant is requested while a read is held in WAIT;
           BUSACK must not come until that M-cycle ends
   nmi     an NMI pulse inside every grant: taken once each, after release
-  int     grants of 10..60 us: INT pulses wholly inside a grant are lost
-          (INT is level-sampled at instruction ends), and so may be one that
-          began before a grant and ends inside it; all others must be taken.
-          (Every scenario counts INTs; with NMIs, a pulse inside the NMI
-          handler is lost too, so that one only reports.)
+  int     grants of 10..60 us: INT pulses the Z80 hardly sees outside a
+          grant are lost (INT is level-sampled at instruction ends).
+          (Every scenario traces INT frames on the RP: a frame without an
+          INTA cycle is an error unless the Z80 had the bus for under 6 us of
+          the pulse. With NMIs a pulse inside the NMI handler is lost too, and
+          after a reset the Z80 runs with DI, so those two only report.)
   reset   every 4th grant resets the Z80 with BUSREQ held: it must grant again
           and restart at 0000h
 
@@ -55,8 +56,12 @@ FIELDS = ('magic enable period hold_min_us hold_max_us wait_us events reset_ever
           'contention_got nmis resets reset_acks_low reset_regrants reset_requests '
           'ints_swallowed ints_tail lat_min lat_max').split()
 OFF = {name: 4 * i for i, name in enumerate(FIELDS)}
-OFF.update(lat_sum=128, rel_max=136, granted_cycles=144, int_acks=152, nmi_fetches=156, reset_acks_end=160)
-COUNTERS = FIELDS[FIELDS.index('grants'):] + ['int_acks', 'nmi_fetches', 'reset_acks_end']
+OFF.update(lat_sum=128, rel_max=136, granted_cycles=144, int_acks=152, nmi_fetches=156, reset_acks_end=160,
+           int_frames=1208, int_missed=1212, int_ack_max=1216, int_width=1220, int_miss_frame=1224,
+           int_miss_grants=1240, int_miss_n=1304, int_miss_raw=1320, int_miss_tick=2088,
+           int_missed_covered=2856)
+COUNTERS = FIELDS[FIELDS.index('grants'):] + ['int_acks', 'nmi_fetches', 'reset_acks_end',
+                                              'int_frames', 'int_missed', 'int_ack_max', 'int_missed_covered']
 DRIVE, NMI, RESET = 1, 2, 4
 
 
@@ -116,6 +121,32 @@ def flash(elf):
     time.sleep(1.5)
     p.command('rtt stop; rtt setup 0x20000000 0x40000; rtt start')
     time.sleep(.5)
+
+
+def decode(raw):
+    """A bus request word (GPIO0-31): strobes are active low."""
+    kinds = [n for bit, n in ((27, 'M1'), (28, 'IORQ'), (29, 'MREQ'), (30, 'RD'), (31, 'WR')) if not raw >> bit & 1]
+    return f'{raw >> 8 & 0xffff:04x} {raw & 0xff:02x} {"+".join(kinds)}'
+
+
+def show_int_misses(p, ctl, st):
+    """INT frames that ended without an INTA cycle, as the firmware traced them."""
+    width = p.read(ctl + OFF['int_width'])[0]
+    print(f"  INT frames {st['int_frames']}, without INTA {st['int_missed']} "
+          f"({st['int_missed_covered']} with the Z80 on the bus under 6 us of the pulse), "
+          f"latest INTA {st['int_ack_max'] / 2:.1f} us into the frame (INT low {width / 2:.1f} us)")
+    for k in range(min(st['int_missed'], 4)):
+        frame = p.read(ctl + OFF['int_miss_frame'] + 4 * k)[0]
+        n = p.read(ctl + OFF['int_miss_n'] + 4 * k)[0]
+        nreq, ngr, on_bus = n & 255, n >> 8 & 255, n >> 16
+        grants = p.read(ctl + OFF['int_miss_grants'] + 16 * k, 4)[:ngr]
+        raws = p.read(ctl + OFF['int_miss_raw'] + 192 * k, 48)[:nreq]
+        ticks = p.read(ctl + OFF['int_miss_tick'] + 192 * k, 48)[:nreq]
+        gtxt = ', '.join(f'{(g & 0xffff) / 2:.1f}..{(g >> 16) / 2:.1f} us' for g in grants) or 'none'
+        print(f'  miss {k}: frame {frame}, grants near the pulse: {gtxt}, Z80 on the bus {on_bus / 2:.1f} us '
+              f'of the pulse; requests in the first 40 us:')
+        for raw, t in zip(raws, ticks):
+            print(f'      {t / 2:5.1f} us  {decode(raw)}')
 
 
 def main():
@@ -208,6 +239,7 @@ def main():
             swallowed, tail = s1 - s0, tail1 - tail0
             print(f'  INT: {pulses} pulses, {swallowed} wholly inside grants, {tail} ending inside one, '
                   f'{ints} counted by the Z80, {a1 - a0} INTA cycles on the bus')
+            show_int_misses(p, ctl, st)
             if cfg['events'] & RESET:
                 print(f'  resets in grants {st["resets"]}, Z80 restarts {z2[Z_RESETS] - 1}, re-granted after reset '
                       f'{st["reset_regrants"]}, requests before re-grant {st["reset_requests"]}, '
@@ -215,9 +247,12 @@ def main():
                 checks += [('Z80 re-granted after each reset', st['reset_regrants'] == st['resets']),
                            ('Z80 restarted once per reset', z2[Z_RESETS] - 1 == st['resets'])]
             elif not cfg['events'] & NMI:
-                # +-1 for the host's two reads (counter, timer) at each end.
-                checks.append(('INTs: pulses - inside - (0..ending inside) taken (+-1)',
-                               pulses - swallowed - tail - 1 <= ints <= pulses - swallowed + 1))
+                # A frame without an INTA is an error unless a grant kept the
+                # Z80 off the bus for (nearly) the whole pulse. (After a reset
+                # the Z80 runs with DI, and NMI handlers keep IFF1 clear, so
+                # those scenarios are not checked.)
+                checks.append(('every INT the Z80 could see was taken',
+                               st['int_missed'] == st['int_missed_covered'] and st['int_frames'] > 0))
             if st['stray_requests']:
                 print(f'  stray request {st["stray_raw"]:08x}')
             for text, ok in checks:
