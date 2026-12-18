@@ -176,4 +176,23 @@ option(ZX_BUS_DMA "Debug: a DMA device that tests BUSREQ/BUSACK (bus_dma.hpp, te
 if (ZX_BUS_DMA)
     target_compile_definitions(rp2350_driver PRIVATE ZX_BUS_DMA=1)
 endif()
+option(Z80_NONCONFORMING_CORE
+    "Support TV80-like chips: late write data, unsynchronised WAIT (z80_bus_async_nonconforming.pio)" OFF)
+if (Z80_NONCONFORMING_CORE)
+    if (NOT Z80_BUS_MODE STREQUAL "ASYNC")
+        message(FATAL_ERROR "Z80_NONCONFORMING_CORE needs Z80_BUS_MODE=ASYNC")
+    endif()
+    if (Z80_BUS_CAPTURE_PIO0)
+        message(FATAL_ERROR "Z80_NONCONFORMING_CORE fills PIO0; Z80_BUS_CAPTURE_PIO0 does not fit")
+    endif()
+    # WAIT rises ~16 RP cycles into the CLK low phase; keep 12 more before CLK rises.
+    math(EXPR Z80_LOW_PHASE_CYCLES "${RP_SYS_CLOCK_KHZ} * 1000 / (2 * ${Z80_CLOCK_HZ})")
+    if (Z80_LOW_PHASE_CYCLES LESS 28)
+        message(FATAL_ERROR "Z80_NONCONFORMING_CORE needs at least 28 RP cycles per CLK half-period, "
+            "got ${Z80_LOW_PHASE_CYCLES}: lower Z80_CLOCK_HZ or raise RP_SYS_CLOCK_KHZ")
+    endif()
+    pico_generate_pio_header(rp2350_driver
+        ${CMAKE_CURRENT_LIST_DIR}/z80_bus_async_nonconforming.pio)
+    target_compile_definitions(rp2350_driver PRIVATE Z80_NONCONFORMING_CORE=1)
+endif()
 pico_add_extra_outputs(rp2350_driver)

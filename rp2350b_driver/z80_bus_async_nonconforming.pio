@@ -1,0 +1,63 @@
+; Z80_NONCONFORMING_CORE builds only: replacements for two z80_bus_async.pio
+; programs, for TV80/T80-derived chips that break Zilog bus timing. The clock,
+; read detector and service programs are shared with the normal build.
+;
+; 1. Write data is not set up before /WR. TV80 (T2Write=1) changes D and drops
+;    /WR on the same CLK edge, so a snapshot taken as /WR falls can hold the
+;    previous write's data. A Zilog Z80 drives D about half a T or more earlier.
+; 2. /WAIT is not synchronised. Several flip-flops on both CLK edges sample
+;    the pin directly, so a release near an edge can be seen by only some.
+
+.program z80_async_guard_nc
+.pio_version 1
+; z80_async_guard, except that WAIT rises only in the middle of a CLK low
+; phase. CMakeLists.txt checks that the low phase is long enough for [12].
+.wrap_target
+    set pins, 1
+scan_request:
+    mov osr, ~pins ; IN_BASE=IORQ: bit0 IORQ, bit1 MREQ, bit2 RD, bit3 WR
+    out x, 1 ; IORQ
+    jmp x-- assert_wait
+    jmp pin scan_request ; JMP_PIN=RD
+assert_wait:
+    set pins, 0
+    wait 1 irq 3 ; reply data/OE are driven; clears DATA_READY
+    wait 1 gpio 24 ; a fresh falling CLK edge, whatever the phase now
+    wait 0 gpio 24 [12] ; ~50 ns into the low phase at 300 MHz
+    set pins, 1
+wait_end:
+    mov osr, ~pins
+    out x, 4
+    jmp x-- wait_end
+.wrap
+
+.program z80_async_detector_nc
+.pio_version 1
+; z80_async_detector, except that the published snapshot is taken again ~70 ns
+; (at 300 MHz) after the strobes were recognised, once D has settled. /WR stays
+; low for 1.5 T, 300 ns at 5 MHz, so the strobes are still active by then.
+; 18 words: with the read detector (5) and service (9) this fills PIO0.
+.wrap_target
+scan:
+    wait 1 gpio 25 ; /RESET: ignore all requests while reset is asserted
+    mov osr, ~pins
+    out null, 27
+    out x, 5 ; WR|RD|MREQ|IORQ|M1, active high
+    set y, 20 ; MREQ+WR alone
+    jmp x!=y not_posted [15] ; the delay applies to both paths
+    mov isr, pins ; settled address and data
+    push block ; posted memory write
+    wait 1 gpio 29 ; until /MREQ rises
+.wrap
+not_posted:
+    set y, 18 ; IORQ+WR: I/O write
+    jmp x!=y not_out
+request:
+    mov isr, pins ; settled address and data
+    push block ; accepted detector snapshot to the M33
+    wait 1 gpio 28 ; /IORQ rises only after the reply has released WAIT
+    jmp scan
+not_out:
+    set y, 3 ; M1+IORQ alone: interrupt acknowledge
+    jmp x!=y scan ; a read (read detector) or not yet coherent
+    jmp request

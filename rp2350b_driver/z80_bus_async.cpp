@@ -7,6 +7,9 @@
 #include <pico/stdlib.h>
 
 #include "z80_bus_async.pio.h"
+#ifdef Z80_NONCONFORMING_CORE
+#include "z80_bus_async_nonconforming.pio.h"
+#endif
 #include "z80_pins.hpp"
 
 namespace z80pio {
@@ -14,6 +17,19 @@ namespace z80pio {
 namespace {
 
 constexpr uint kDataReadyIrq = 3;
+
+// The only two programs that differ for a core that breaks Zilog bus timing.
+#ifdef Z80_NONCONFORMING_CORE
+constexpr const pio_program_t& kGuardProgram = z80_async_guard_nc_program;
+constexpr const pio_program_t& kDetectorProgram = z80_async_detector_nc_program;
+constexpr auto guard_default_config = z80_async_guard_nc_program_get_default_config;
+constexpr auto detector_default_config = z80_async_detector_nc_program_get_default_config;
+#else
+constexpr const pio_program_t& kGuardProgram = z80_async_guard_program;
+constexpr const pio_program_t& kDetectorProgram = z80_async_detector_program;
+constexpr auto guard_default_config = z80_async_guard_program_get_default_config;
+constexpr auto detector_default_config = z80_async_detector_program_get_default_config;
+#endif
 
 void assign_async_bus_pins(PIO bus_pio, PIO clock_pio)
 {
@@ -60,8 +76,8 @@ void AsyncBusDriver::init(uint32_t z80_hz)
 
     bus_offset_ = pio_add_program(bus_pio_, &z80_async_bus_program);
     const uint clock_offset = pio_add_program(clock_pio_, &z80_async_clock_program);
-    guard_offset_ = pio_add_program(clock_pio_, &z80_async_guard_program);
-    detector_offset_ = pio_add_program(bus_pio_, &z80_async_detector_program);
+    guard_offset_ = pio_add_program(clock_pio_, &kGuardProgram);
+    detector_offset_ = pio_add_program(bus_pio_, &kDetectorProgram);
     read_detector_offset_ = pio_add_program(bus_pio_, &z80_async_read_detector_program);
 
     assign_async_bus_pins(bus_pio_, clock_pio_);
@@ -74,7 +90,7 @@ void AsyncBusDriver::init(uint32_t z80_hz)
     hard_assert(clock_divider >= 1.0f && clock_divider < 65536.0f);
     sm_config_set_clkdiv(&clock_config, clock_divider);
 
-    pio_sm_config guard_config = z80_async_guard_program_get_default_config(guard_offset_);
+    pio_sm_config guard_config = guard_default_config(guard_offset_);
     sm_config_set_set_pins(&guard_config, pWAIT, 1);
     sm_config_set_clkdiv(&guard_config, 1.0f);
     sm_config_set_in_pins(&guard_config, pIORQ);
@@ -83,7 +99,7 @@ void AsyncBusDriver::init(uint32_t z80_hz)
     sm_config_set_jmp_pin(&guard_config, pRD); // RD low asserts WAIT
 
 
-    pio_sm_config detector_config = z80_async_detector_program_get_default_config(detector_offset_);
+    pio_sm_config detector_config = detector_default_config(detector_offset_);
     sm_config_set_in_pins(&detector_config, pD0);
     sm_config_set_in_pin_count(&detector_config, 32);
     sm_config_set_out_shift(&detector_config, true, false, 32);

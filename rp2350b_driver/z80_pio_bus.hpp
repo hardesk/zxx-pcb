@@ -93,7 +93,11 @@ private:
 
 class AsyncBusDriver {
 public:
+#ifdef Z80_NONCONFORMING_CORE
+    static constexpr char const* id = "async WAIT (detector/service), nonconforming core";
+#else
     static constexpr char const* id = "async WAIT (detector/service)";
+#endif
     // Memory writes are posted: no WAIT, no reply (see z80_bus_async.pio).
     static constexpr bool posts_memory_writes = true;
 

@@ -10,6 +10,8 @@ Z80_CLOCK_HZ  ?= 4000000
 # RP2350 system clock (300 MHz halves bus reply latency; see tests/bus_speed_20261008.md).
 # Above 150 MHz, main() raises VREG and slows flash SCK. Use 150000 for stock speed.
 RP_SYS_CLOCK_KHZ ?= 300000
+# ON for TV80-like chips that break Zilog bus timing (z80_bus_async_nonconforming.pio).
+NONCONFORMING_CORE ?= OFF
 
 CMAKE         ?= cmake
 PYTHON        ?= python3
@@ -41,6 +43,7 @@ CMAKE_CONFIG_ARGS := \
 
 CMAKE_CONFIG_ARGS += -DZ80_CLOCK_HZ=$(Z80_CLOCK_HZ)
 CMAKE_CONFIG_ARGS += -DRP_SYS_CLOCK_KHZ=$(RP_SYS_CLOCK_KHZ)
+CMAKE_CONFIG_ARGS += -DZ80_NONCONFORMING_CORE=$(NONCONFORMING_CORE)
 
 ifneq ($(strip $(PICO_SDK_PATH)),)
 CMAKE_CONFIG_ARGS += -DPICO_SDK_PATH=$(PICO_SDK_PATH)
@@ -69,6 +72,7 @@ help:
 		'Useful overrides:' \
 		'  BUS_MODE=MANUAL|(ASYNC)|FROZEN  BUILD_TYPE=(Release)|Debug' \
 		'  Z80_CLOCK_HZ=5000000 (all modes; overrides cached clock)' \
+		'  NONCONFORMING_CORE=(OFF)|ON (TV80-like chips: late write data, raw WAIT; ASYNC only)' \
 		'  BUILD_DIR=($(BUILD_DIR))  PICO_SDK_PATH=...  OPENOCD=...  PYTHON=...' \
 		'  OPENOCD_HOST=...  RTT_PORT=9090  KEYBOARD_PORT=9091  TAPE_PORT=9092' \
 		'  SWD_SPEED=5000 (kHz; try 1000 for connection troubleshooting)' \
@@ -139,6 +143,7 @@ test-disk:
 test-async-pio:
 	$(PYTHON) tests/test_wait_manual_pio.py
 	$(PYTHON) tests/test_high_wait_pio.py
+	$(PYTHON) tests/test_nonconforming_pio.py
 
 test-bus-benchmarks:
 	$(PYTHON) tests/run_bus_benchmarks.py "$(BENCHMARK_OUTPUT)" --elf "$(ELF)" --z80-hz $(Z80_CLOCK_HZ)
