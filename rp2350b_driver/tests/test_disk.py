@@ -7,7 +7,7 @@
 2. End to end: the real 48 ROM and TR-DOS 5.03 on z80emu (Z80EMU, default
    ~/Projects/speccy/z80emu; skipped if absent). BASIC runs
    RANDOMIZE USR 15616, TR-DOS runs a "boot" from an SCL converted by
-   zx_media.py, and boot SAVEs a file through a REM command.
+   zx_host.py, and boot SAVEs a file through a REM command.
 """
 import importlib.util
 import os
@@ -20,7 +20,7 @@ import zlib
 
 sys.dont_write_bytecode = True
 root = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location('zx_media', root/'tools/zx_media.py')
+spec = importlib.util.spec_from_file_location('zx_host', root/'tools/zx_host.py')
 media = importlib.util.module_from_spec(spec); spec.loader.exec_module(media)
 CXX = os.environ.get('CXX', 'c++')
 

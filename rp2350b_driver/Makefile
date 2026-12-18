@@ -47,7 +47,7 @@ CMAKE_CONFIG_ARGS += -DPICO_SDK_PATH=$(PICO_SDK_PATH)
 endif
 
 .PHONY: help configure build artifacts elf bin hex flash flash-bin \
-	openocd monitor rtt keyboard tape media disk rtt1 rtt2 test-async-pio test-disk test-bus-benchmarks
+	openocd monitor rtt host keyboard tape media disk rtt1 rtt2 test-async-pio test-disk test-bus-benchmarks
 
 help:
 	@printf '%s\n' \
@@ -57,8 +57,9 @@ help:
 		'make openocd               Attach OpenOCD + RTT channels 0/1/2 without reset' \
 		'make monitor               Connect to the OpenOCD command monitor' \
 		'make rtt                   Connect to RTT channel 0' \
-		'make keyboard              Held-key keyboard window on RTT channel 1 (alias: rtt1)' \
-		'make media                 Tape + disk prompt on RTT channel 2 (aliases: tape, rtt2)' \
+		'make host                  Keyboard window (RTT 1) + tape/disk prompt (RTT 2), tools/zx_host.py' \
+		'make keyboard              Keyboard window only (alias: rtt1)' \
+		'make media                 Tape + disk prompt only (aliases: tape, rtt2)' \
 		'make tape TAP_FILE=game.tap Upload and arm a TAP file' \
 		'make disk DISK_FILE=x.trd  Mount a TRD/SCL image (DRIVE=A..D, default A)' \
 		'make test-async-pio        Test the active asynchronous WAIT driver' \
@@ -72,7 +73,7 @@ help:
 		'  OPENOCD_HOST=...  RTT_PORT=9090  KEYBOARD_PORT=9091  TAPE_PORT=9092' \
 		'  SWD_SPEED=5000 (kHz; try 1000 for connection troubleshooting)' \
 		'' \
-		'Run openocd, keyboard, and tape in separate terminals; Ctrl-C stops each (close the keyboard window).'
+		'Run openocd and host in separate terminals. quit (or Ctrl-C) at the zx> prompt closes both.'
 
 configure:
 	$(CMAKE) -S . -B "$(BUILD_DIR)" $(CMAKE_CONFIG_ARGS)
@@ -117,15 +118,20 @@ rtt:
 	$(NC) "$(OPENOCD_HOST)" "$(RTT_PORT)"
 
 # Channels 1 and 2 carry framed messages, so use their protocol-aware clients.
+HOST_TOOL     = $(PYTHON) tools/zx_host.py --host "$(OPENOCD_HOST)" --keyboard-port "$(KEYBOARD_PORT)" --media-port "$(TAPE_PORT)"
+
+host:
+	$(HOST_TOOL)
+
 keyboard rtt1:
-	$(PYTHON) tools/zx_keyboard.py --host "$(OPENOCD_HOST)" --port "$(KEYBOARD_PORT)"
+	$(HOST_TOOL) --keyboard-only
 
 media tape rtt2:
-	$(PYTHON) tools/zx_media.py --host "$(OPENOCD_HOST)" --port "$(TAPE_PORT)" $(if $(strip $(TAP_FILE)),tape "$(TAP_FILE)")
+	$(HOST_TOOL) --media-only $(if $(strip $(TAP_FILE)),tape "$(TAP_FILE)")
 
 disk:
 	$(if $(strip $(DISK_FILE)),,$(error Set DISK_FILE=image.trd|scl))
-	$(PYTHON) tools/zx_media.py --host "$(OPENOCD_HOST)" --port "$(TAPE_PORT)" disk "$(DISK_FILE)" $(DRIVE)
+	$(HOST_TOOL) --media-only disk "$(DISK_FILE)" $(DRIVE)
 
 test-disk:
 	$(PYTHON) tests/test_disk.py

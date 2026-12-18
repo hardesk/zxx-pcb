@@ -8,7 +8,7 @@ sys.dont_write_bytecode = True
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location('zx_keyboard', root / 'tools/zx_keyboard.py')
+spec = importlib.util.spec_from_file_location('zx_host', root / 'tools/zx_host.py')
 sender = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sender)
 assert sender.packet([ord('a'), ord('a')]) == sender.packet([ord('a')])

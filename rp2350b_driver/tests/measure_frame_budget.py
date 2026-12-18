@@ -16,8 +16,7 @@ import time
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'tools'))
-from zx_keyboard import packet
-from zx_media import MediaClient
+from zx_host import MediaClient, packet
 PIO=0x50400000
 DMA=0x50000000
 BUFFERS=(0x20060000,0x20060800,0x20061000)

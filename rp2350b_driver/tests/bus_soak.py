@@ -34,7 +34,7 @@ import re
 import subprocess
 
 sys.path.insert(0, str(ROOT/'tools'))
-from zx_keyboard import packet
+from zx_host import packet
 
 STATUS = 0x3000 # Status block at Z80 B000 (bank 2, offset 3000h).
 # B000 passes, B002 bank marker, B003 pass seed, B004 RAM errors,

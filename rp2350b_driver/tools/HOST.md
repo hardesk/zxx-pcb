@@ -1,24 +1,116 @@
-# Tape, TR-DOS disks and screenshots over RTT
+# Host tool: keyboard, tape, TR-DOS disks and screenshots over RTT
 
-`zx_media.py` (formerly `zx_tape.py`) uses only the Python
-standard library. Over channel 2 on TCP port 9092 it uploads a whole TAP file
-into RP RAM and arms it for the Spectrum ROM loader, and mounts TRD/SCL disk
-images in TR-DOS drives A..D (see [TR-DOS disks](#tr-dos-disks)). The host
-connection can close after an upload; the RP plays the tape and serves the
-disks locally.
+`tools/zx_host.py` uses only the Python standard library (tkinter for the
+keyboard window). It talks to the firmware over two RTT channels that
+`make openocd` exposes as TCP ports:
 
-Start the normal OpenOCD/RTT setup with `make openocd`, which now exposes all
-three channels. If using an already-running VS Code OpenOCD session with the
-current firmware, enter in its Debug Console:
+- channel 1, port 9091: the RZ80 keyboard window ([Keyboard](#keyboard));
+- channel 2, port 9092: the `zx>` prompt for tapes, disks and screenshots
+  ([Media commands](#media-commands)).
+
+| Make target | Runs | Opens |
+| --- | --- | --- |
+| `make host` | `zx_host.py` | keyboard window and `zx>` prompt |
+| `make keyboard` (alias `rtt1`) | `zx_host.py --keyboard-only` | keyboard window |
+| `make media` (aliases `tape`, `rtt2`) | `zx_host.py --media-only` | `zx>` prompt |
+
+With both, the window sends keys while it has focus and the terminal takes
+`zx>` commands. `quit` (or Ctrl-D, Ctrl-C) at the prompt closes both; closing
+the window ends only the keyboard. A command on the command line
+(`zx_host.py tape game.tap`) runs once on the media channel and opens no
+window. `--host`, `--keyboard-port` and `--media-port` select another RTT
+endpoint. One tool should own each channel at a time.
+
+If using an already-running VS Code OpenOCD session with the current firmware,
+start the servers in its Debug Console (do not start a second OpenOCD):
 
 ```text
+monitor rtt server start 9091 1
 monitor rtt server start 9092 2
 ```
 
-## Commands
+`monitor rtt channels` should list `ZX keyboard` (1) and `ZX tape` (2).
+
+## Keyboard
+
+The window sends real key-down/key-up state over RTT channel 1. Keys stay held
+for as long as you hold them, so games, chords and simultaneous keys work.
+Conversion into Spectrum key combinations happens on the RP2350. Channel 0
+remains the console. The 50 Hz interrupt must be enabled in `main.cpp` (it is)
+so the Spectrum ROM scans its keyboard.
+
+The tool waits for the RP's acknowledgement before opening the window. If it
+times out, load the latest firmware, resume the debugger and check RTT
+channel 1; a TCP connection alone does not prove delivery. Closing the window
+sends an empty state. Losing focus releases everything. If the connection
+drops, the firmware releases keys after 500 ms.
+
+### Keys
+
+Physical keys are sent unshifted (US layout), so a key keeps one identity while
+modifiers change. Host Shift is Caps Shift and host Ctrl is Symbol Shift, as on
+a real Spectrum; e.g. Ctrl+P types `"`. Host punctuation keys (`; ' , . / - =`)
+are sent as those characters and the RP maps them to Symbol Shift combinations.
+The Spectrum ROM still determines the meaning of keys in K/L/E modes.
+Cmd, Alt, Caps Lock and unmapped keys are ignored.
+
+| Host key | Meaning |
+| --- | --- |
+| Shift or F1 | Caps Shift |
+| Ctrl or F2 | Symbol Shift |
+| Left / Down / Up / Right | Spectrum cursors |
+| Backspace or Delete | DELETE |
+| Escape | BREAK |
+| Tab | Extended mode |
+| F10 | Reset the RZ80; buffered tape stays in RP RAM, stopped |
+
+Mac keyboards may need Fn for F1/F2/F10. After a reset, use `rewind` at the
+`zx>` prompt to arm the retained tape.
+
+Host autorepeat is suppressed. Windows repeats as extra presses, which are
+ignored while held; X11 and macOS Tk report each repeat as a release+press
+pair, so a release is only sent after a 40 ms grace period with no re-press of
+that key.
+
+### Keyboard firmware API and transport
+
+`Rp2350ZxEnv::keyboard` owns an eight-row matrix. `keyboard.set_key(row, col,
+down)` edits a native key, `clear()` releases everything, and
+`set_host_keys(codes, count)` replaces the whole state with converted host keys.
+All calls are on core0. An incoming snapshot replaces any manually set state.
+Rows are selected by low address bits A8..A15; selected rows are ANDed, columns
+0..4 are active-low, odd ports return 0xFF. The existing even-port upper bits
+remain 0xA0 (EAR low). Both legacy I/O handling and PIO requests use this matrix.
+
+Packets are 35 bytes: `ZK`, 16 little-endian uint16 host codes (zero-padded), and
+an 8-bit sum of the 32 payload bytes. Printable codes are Unicode values;
+special host codes are listed in `ZxKeyboard::HostKey`. Snapshots are sent on
+changes and every 100 ms. The checksum and sliding decoder recover from broken
+frames; the full state prevents stuck synthetic modifiers after dropped releases.
+RTT polling is bounded and runs between bus requests on core0, at most once per
+2 ms, including before I/O replies. No second-core matrix sharing is needed.
+Only one sender should own the keyboard channel.
+
+### Keyboard validation
 
 ```sh
-python3 tools/zx_media.py        # or: make media (aliases: make tape, make rtt2)
+python3 tests/test_keyboard.py
+python3 tests/test_rom.py
+```
+
+Tests exercise the real C++ matrix/decoder with sanitizers and packets from
+`zx_host.py`, including active-low row selection, overlapping modifiers,
+corruption/resynchronization, timeout and timer wrap. They do not test physical
+SWD latency or real windowing-system key events.
+
+References: [OpenOCD RTT](https://openocd.org/doc-release/html/General-Commands.html),
+and the
+[Sinclair keyboard manual](https://worldofspectrum.org/ZXBasicManual/zxmanappc.html).
+
+## Media commands
+
+```sh
+python3 tools/zx_host.py --media-only   # or: make media; make host adds the keyboard
 ```
 
 ```text
@@ -43,15 +135,14 @@ Quote paths containing spaces. Windows paths also work as one-shot arguments;
 forward-slash paths work in the interactive prompt on every platform.
 
 ```sh
-python3 tools/zx_media.py tape "my game.tap"
-python3 tools/zx_media.py disk demo.trd
-python3 tools/zx_media.py status
-python3 tools/zx_media.py scrshot title.png
+python3 tools/zx_host.py tape "my game.tap"
+python3 tools/zx_host.py disk demo.trd
+python3 tools/zx_host.py status
+python3 tools/zx_host.py scrshot title.png
 make disk DISK_FILE=demo.scl DRIVE=B
 ```
 
-Use `--host`/`--port` for another RTT endpoint. One tool owns channel 2 at a time.
-Keyboard channel 1 can remain connected while uploading or playing tape.
+The keyboard keeps working while a tape uploads or plays.
 
 - `tape <file>` validates block lengths locally, uploads in acknowledged 512-byte
   chunks, and commits/arms the whole file after CRC verification on the RP.
@@ -59,7 +150,7 @@ Keyboard channel 1 can remain connected while uploading or playing tape.
   A `.zip` is unpacked on the host: the first `.tap` entry in archive order, in
   any subdirectory, is uploaded (macOS `__MACOSX/` and `._` entries are skipped).
 - `stop` stops playback and keeps the file. It does not press BREAK on the ZX;
-  use the keyboard sender's Escape if you also want to cancel LOAD.
+  use Escape in the keyboard window if you also want to cancel LOAD.
   During an incomplete upload, `stop` aborts it and releases the buffer.
 - `rewind` returns to block zero and re-arms the file. It can restart the pilot
   signal if the ROM is already waiting for tape.
